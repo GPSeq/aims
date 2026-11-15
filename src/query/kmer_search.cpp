@@ -155,7 +155,10 @@ void add_relative_posting(CandidateAccumulator& accumulator,
 
 // Resolve a sequence ID back to its stored name for structured top-k output.
 std::string_view sequence_name_for(const build::KmerExactIndex& index, SequenceId id) {
-  // Sequence metadata is small compared with postings, so a linear scan is acceptable here.
+  // Sequence IDs are normally dense record ordinals, so try the direct slot first.
+  if (id < index.sequences.size() && index.sequences[static_cast<std::size_t>(id)].sequence_id == id) {
+    return index.sequences[static_cast<std::size_t>(id)].name;
+  }
   for (const auto& sequence : index.sequences) {
     // Return the matching name once the sequence ID is found.
     if (sequence.sequence_id == id) {
@@ -497,6 +500,11 @@ instrumentation::QueryMetrics search_kmer_exact(const build::KmerExactIndex& ind
   // Stop timing after all candidate reporting data has been prepared.
   metrics.elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now() - start);
+  // Evaluation-only probes run after timing so they never inflate reported latency.
+  metrics.probe_tie_ranks.reserve(options.probe_documents.size());
+  for (const auto document_id : options.probe_documents) {
+    metrics.probe_tie_ranks.push_back(accumulator.tie_aware_rank(document_id));
+  }
   // Return the complete per-query metrics object to CLI and benchmark callers.
   return metrics;
 }

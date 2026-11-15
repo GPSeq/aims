@@ -9,8 +9,22 @@
 namespace aims::serialization {
 
 constexpr std::uint32_t index_magic = 0x534d4941U; // AIMS, little-endian byte order.
-constexpr std::uint16_t index_format_version = 1;
-constexpr std::uint64_t checksum_seed = 1469598103934665603ULL;
+// Version 2: compact varint dictionary metadata, contiguous per-layer posting regions,
+// v2 posting block codec, and an XXH64 checksum footer.
+constexpr std::uint16_t index_format_version = 2;
+constexpr std::uint64_t checksum_seed = 0;
+
+/**
+ * Whether a reader hashes the whole file against the checksum footer before exposing it.
+ * Skip keeps all structural checks (header, offsets, sizes, varints, key order) and posting
+ * decoders stay bounds-checked, so a corrupt file still cannot cause out-of-bounds reads; it
+ * only stops detecting silent bit flips inside payload values. With mmap, Skip also avoids
+ * faulting in every page of the index at load time.
+ */
+enum class ChecksumPolicy : std::uint8_t {
+  Verify,
+  Skip,
+};
 
 struct IndexHeader {
   std::uint32_t magic{index_magic};
@@ -52,7 +66,9 @@ void write_kmer_exact_index(const std::filesystem::path& path,
  * @throws std::runtime_error if the header, offsets, enum values, or checksum are invalid.
  * @return A KmerExactIndex with owned compressed posting blocks.
  */
-[[nodiscard]] build::KmerExactIndex read_kmer_exact_index(const std::filesystem::path& path);
+[[nodiscard]] build::KmerExactIndex read_kmer_exact_index(
+    const std::filesystem::path& path,
+    ChecksumPolicy checksum_policy = ChecksumPolicy::Verify);
 
 /**
  * @fn read_kmer_exact_index_mmap
@@ -60,11 +76,13 @@ void write_kmer_exact_index(const std::filesystem::path& path,
  * @signature build::KmerExactIndex read_kmer_exact_index_mmap(const std::filesystem::path& path, std::uint64_t decoded_block_cache_size);
  * @param path Input index path.
  * @param decoded_block_cache_size Maximum number of decoded posting blocks cached per posting store; zero disables caching.
+ * @param checksum_policy Verify (default) or Skip the whole-file checksum; see ChecksumPolicy.
  * @throws std::runtime_error if mapping, validation, or parsing fails.
  * @return A KmerExactIndex whose posting blocks reference the mapped file.
  */
 [[nodiscard]] build::KmerExactIndex read_kmer_exact_index_mmap(
     const std::filesystem::path& path,
-    std::uint64_t decoded_block_cache_size = 0);
+    std::uint64_t decoded_block_cache_size = 0,
+    ChecksumPolicy checksum_policy = ChecksumPolicy::Verify);
 
 } // namespace aims::serialization

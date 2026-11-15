@@ -65,6 +65,14 @@ struct QueryMetrics {
   ComparisonStage stage{ComparisonStage::ExactRetrieval};
   std::vector<LayerMetrics> per_k;
   std::vector<TopKResult> topk_results;
+  /**
+   * Tie-aware rank for each KmerSearchOptions::probe_documents entry, in the same order:
+   * 1 + the number of candidates strictly better on (score, supporting seeds) than the
+   * document's best candidate, or 0 when the document never became a candidate. Unlike
+   * topk_results this does not depend on the arbitrary identifier tie-break or on topk.
+   * Not serialized; used by benchmark recall.
+   */
+  std::vector<std::uint64_t> probe_tie_ranks;
 };
 
 std::string stage_name(ComparisonStage stage);

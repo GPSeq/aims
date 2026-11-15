@@ -2,6 +2,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "aims/index/exact_dictionary.hpp"
@@ -16,7 +17,8 @@ struct PlannedSeed {
   double information{0.0};
   double estimated_cost{1.0};
   double priority{0.0};
-  std::string skip_reason;
+  // Empty when the seed is usable. Always points at a static string, so no allocation per seed.
+  std::string_view skip_reason;
 };
 
 struct QueryPlan {

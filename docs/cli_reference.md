@@ -26,6 +26,7 @@ Important options:
 ```text
 --threads N
 --mmap
+--skip-checksum
 --posting-cache-blocks N
 --posting-cache-bytes N
 --query-chunk-size N
@@ -37,7 +38,7 @@ Important options:
 --hot-mode skip|doc-only
 ```
 
-`--threads` preserves input-order output. `--mmap` keeps compressed posting blocks file-backed. `--posting-cache-blocks` caches decoded posting blocks. `--hot-seed-threshold` applies a query-time collection-frequency cutoff. `--hot-seed-class` applies the build-time frequency class policy. `--hot-mode doc-only` uses hot seeds once per document/sequence/strand candidate instead of every coordinate.
+`--threads` preserves input-order output. `--mmap` keeps compressed posting blocks file-backed. `--skip-checksum` skips the whole-file XXH64 check at load (structural validation and bounds-checked decoding still apply), which with `--mmap` avoids faulting in the entire index up front. `--posting-cache-blocks` caches decoded posting blocks. `--hot-seed-threshold` applies a query-time collection-frequency cutoff. `--hot-seed-class` applies the build-time frequency class policy. `--hot-mode doc-only` uses hot seeds once per document/sequence/strand candidate instead of every coordinate.
 
 Candidate strand is relative to the query, not an absolute reference annotation. It is `forward`
 when query and reference occurrences have equal canonical orientation and `reverse` when they
@@ -58,6 +59,7 @@ Useful benchmark options:
 
 ```text
 --mmap
+--skip-checksum
 --posting-cache-blocks N
 --posting-cache-bytes N
 --cache-mode disabled|cold|warm
@@ -72,7 +74,7 @@ Useful benchmark options:
 --hot-mode skip|doc-only
 ```
 
-`aims_bench` emits one `BenchmarkResult` JSON object. When truth is provided, it reports top-1/top-5/top-10 recall. Load time, build time, query time, RSS, bytes read per query, and postings decoded per query are reported separately. `--threads` controls the internal index build and has the same OpenMP requirement as `aims_build`.
+`aims_bench` emits one `BenchmarkResult` JSON object. When truth is provided, it reports top-1/top-5/top-10 recall and tie-aware variants (`top{1,5,10}_tie_aware_recall`). Tie-aware recall counts an expected document as a hit at N when fewer than N candidates beat it on (score, supporting seeds), so candidates that tie exactly and are ordered only by identifier (for example identical transcript isoforms) are not counted as misses, even when the tie group is larger than `--topk`. Load time, build time, query time, RSS, bytes read per query, and postings decoded per query are reported separately. `--threads` controls the internal index build and has the same OpenMP requirement as `aims_build`.
 
 `disabled` performs streaming posting decode without an LRU. `cold` clears the configured LRU
 before every measured query. `warm` performs one complete unmeasured query pass before timing.
@@ -84,4 +86,4 @@ aims_validate --index index.aims --mmap
 aims_dump --index index.aims --mmap
 ```
 
-Both commands validate the same checksum-protected binary format. `aims_dump` prints source metadata, sequence metadata, and per-k layer summaries.
+Both commands validate the same checksum-protected binary format; `aims_dump` also accepts `--skip-checksum`. `aims_dump` prints source metadata, sequence metadata, and per-k layer summaries.

@@ -1,27 +1,21 @@
 #pragma once
 
 #include <condition_variable>
-#include <memory>
-#include <span>
-#include <functional>
+#include <cstdint>
 #include <list>
+#include <memory>
 #include <mutex>
+#include <span>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "aims/codecs/posting_block_codec.hpp"
+#include "aims/index/posting.hpp"
 #include "aims/types.hpp"
 
 namespace aims::index {
-
-struct Posting {
-  DocumentId document_id{0};
-  SequenceId sequence_id{0};
-  Position position{0};
-  Strand strand{Strand::Forward};
-
-  friend auto operator<=>(const Posting&, const Posting&) = default;
-};
 
 class PostingView {
 public:
@@ -40,10 +34,17 @@ private:
   std::uint64_t encoded_bytes_{0};
 };
 
+/**
+ * Compressed posting storage for one k layer.
+ *
+ * All blocks live in one immutable contiguous byte region (an owned buffer, a whole-file read
+ * buffer, or a memory-mapped file) addressed by an offset table. Because the region is
+ * immutable and reference-counted, copies share it instead of duplicating bytes.
+ */
 class PostingStore {
 public:
   PostingStore() = default;
-  /** Copies compressed storage safely, rebinding owned blocks and sharing external owners. */
+  /** Copies share the immutable block storage; decoded-block caches are not copied. */
   PostingStore(const PostingStore& other);
   PostingStore& operator=(const PostingStore& other);
   PostingStore(PostingStore&&) noexcept = default;
@@ -54,25 +55,34 @@ public:
     std::uint64_t encoded_bytes_read{0};
   };
 
+  /** Sort and encode raw posting lists into a contiguous owned block region. */
   void build(std::vector<std::vector<Posting>> postings_by_seed);
+  /** Pack separately encoded blocks into a contiguous owned block region. */
   void build_encoded(std::vector<std::vector<std::uint8_t>> encoded_blocks,
                      std::vector<std::uint64_t> posting_counts);
-
   /**
-   * @fn build_encoded_refs
-   * @brief Initialize the posting store from externally owned compressed block references.
-   * @signature void build_encoded_refs(std::vector<std::shared_ptr<const void>> owners, std::vector<const std::uint8_t*> block_data, std::vector<std::uint64_t> encoded_sizes, std::vector<std::uint64_t> posting_counts);
-   * @param owners Shared lifetime owners for mapped or externally stored block memory.
-   * @param block_data Pointers to compressed posting block bytes.
-   * @param encoded_sizes Encoded byte length for each posting block.
-   * @param posting_counts Logical posting count for each block.
-   * @throws std::invalid_argument if vector sizes differ.
-   * @return None.
+   * Adopt an owned contiguous block region.
+   * @param blob Concatenated encoded blocks.
+   * @param offsets posting_counts.size() + 1 monotonically increasing offsets into blob,
+   *        starting at 0 and ending at blob.size().
+   * @param posting_counts Logical posting count per block.
+   * @throws std::invalid_argument if the offsets are inconsistent.
    */
-  void build_encoded_refs(std::vector<std::shared_ptr<const void>> owners,
-                          std::vector<const std::uint8_t*> block_data,
-                          std::vector<std::uint64_t> encoded_sizes,
-                          std::vector<std::uint64_t> posting_counts);
+  void build_contiguous(std::vector<std::uint8_t> blob,
+                        std::vector<std::uint64_t> offsets,
+                        std::vector<std::uint64_t> posting_counts);
+  /**
+   * Reference an externally owned contiguous block region (e.g. a mapped file) without copying.
+   * @param owner Keeps `data` alive for the lifetime of this store and its copies.
+   * @param data Start of the block region.
+   * @param offsets As for build_contiguous, relative to `data`.
+   * @param posting_counts Logical posting count per block.
+   */
+  void build_contiguous_ref(std::shared_ptr<const void> owner,
+                            const std::uint8_t* data,
+                            std::vector<std::uint64_t> offsets,
+                            std::vector<std::uint64_t> posting_counts);
+
   void set_cache_limit(std::uint64_t max_decoded_blocks) const;
   void set_cache_byte_limit(std::uint64_t max_decoded_bytes) const;
   void clear_cache() const;
@@ -80,39 +90,66 @@ public:
   [[nodiscard]] PostingView fetch_doc_only(SeedId id) const;
 
   /**
-   * @fn visit_postings
    * @brief Stream postings from one compressed block into a visitor callback.
-   * @signature ReadStats visit_postings(SeedId id, const std::function<void(const Posting&)>& visitor) const;
    * @param id Seed identifier whose posting block should be decoded.
-   * @param visitor Callback invoked once per decoded posting.
+   * @param visitor Callable invoked once per decoded posting; inlined into the decode loop.
    * @throws std::runtime_error if the compressed posting block is malformed.
    * @return ReadStats with logical postings decoded and compressed bytes read.
    */
-  [[nodiscard]] ReadStats visit_postings(
-      SeedId id,
-      const std::function<void(const Posting&)>& visitor) const;
+  template <typename Visitor>
+  [[nodiscard]] ReadStats visit_postings(SeedId id, Visitor&& visitor) const {
+    const auto index = checked_index(id);
+    const auto count = posting_counts_[index];
+    const auto encoded_size = offsets_[index + 1U] - offsets_[index];
+    if (cache_enabled()) {
+      bool decoded_here = false;
+      auto decoded = cache_get_or_decode(id, decoded_here, true);
+      const ReaderPin pin{this, id};
+      for (const auto& posting : *decoded) {
+        visitor(posting);
+      }
+      return ReadStats{
+          .postings_decoded = decoded_here ? count : 0,
+          .encoded_bytes_read = decoded_here ? encoded_size : 0,
+      };
+    }
+    codecs::PostingBlockCodec{}.visit(block_bytes(index), count, visitor);
+    return ReadStats{.postings_decoded = count, .encoded_bytes_read = encoded_size};
+  }
+
   [[nodiscard]] std::uint64_t size() const noexcept;
   /** Return a zero-copy view of one compressed block, regardless of its backing store. */
   [[nodiscard]] std::span<const std::uint8_t> encoded_block(SeedId id) const;
+  /** Return the whole contiguous compressed region; block i spans [offsets[i], offsets[i+1]). */
+  [[nodiscard]] std::span<const std::uint8_t> encoded_region() const noexcept;
+  [[nodiscard]] std::span<const std::uint64_t> block_offsets() const noexcept;
   /** Return the logical number of postings declared for one compressed block. */
   [[nodiscard]] std::uint64_t posting_count(SeedId id) const;
-  [[nodiscard]] std::span<const std::vector<std::uint8_t>> encoded_blocks() const noexcept;
   [[nodiscard]] std::span<const std::uint64_t> posting_counts() const noexcept;
 
 private:
-  struct EncodedBlockRef {
-    std::shared_ptr<const void> owner{};
-    const std::uint8_t* data{nullptr};
-    std::uint64_t encoded_size{0};
-    std::uint64_t posting_count{0};
-  };
-
   struct CacheEntry {
     SeedId id{0};
     std::shared_ptr<const std::vector<Posting>> postings;
     std::uint64_t decoded_bytes{0};
   };
 
+  // Releases a cache reader pin on scope exit, including when a visitor throws.
+  struct ReaderPin {
+    const PostingStore* store;
+    SeedId id;
+    ReaderPin(const PostingStore* s, SeedId i) : store(s), id(i) {}
+    ReaderPin(const ReaderPin&) = delete;
+    ReaderPin& operator=(const ReaderPin&) = delete;
+    ~ReaderPin() { store->release_cache_reader(id); }
+  };
+
+  void adopt_region(std::shared_ptr<const void> owner,
+                    const std::uint8_t* data,
+                    std::vector<std::uint64_t> offsets,
+                    std::vector<std::uint64_t> posting_counts);
+  void reset_cache_state();
+  [[nodiscard]] std::size_t checked_index(SeedId id) const;
   [[nodiscard]] std::span<const std::uint8_t> block_bytes(std::size_t index) const noexcept;
   [[nodiscard]] std::shared_ptr<const std::vector<Posting>> decode_block(std::size_t index) const;
   void cache_put_locked(SeedId id,
@@ -125,9 +162,12 @@ private:
   [[nodiscard]] bool cache_enabled() const;
   void trim_cache_locked() const;
 
-  std::vector<std::vector<std::uint8_t>> encoded_blocks_{};
+  // Immutable backing storage shared by copies.
+  std::shared_ptr<const void> owner_{};
+  const std::uint8_t* data_{nullptr};
+  std::vector<std::uint64_t> offsets_{0};
   std::vector<std::uint64_t> posting_counts_{};
-  std::vector<EncodedBlockRef> block_refs_{};
+
   mutable std::uint64_t max_cached_blocks_{0};
   mutable std::uint64_t max_cached_bytes_{0};
   mutable std::uint64_t cached_bytes_{0};

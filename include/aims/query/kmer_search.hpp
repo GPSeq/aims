@@ -1,5 +1,7 @@
 #pragma once
 
+#include <span>
+
 #include <cstdint>
 
 #include "aims/build/index_builder.hpp"
@@ -22,6 +24,8 @@ struct KmerSearchOptions {
   bool use_frequency_class_hot_policy{false};
   FrequencyClass hot_seed_min_class{FrequencyClass::VeryHot};
   HotSeedMode hot_seed_mode{HotSeedMode::Skip};
+  // Documents whose tie-aware rank should be reported in QueryMetrics::probe_tie_ranks.
+  std::span<const DocumentId> probe_documents{};
 };
 
 /**

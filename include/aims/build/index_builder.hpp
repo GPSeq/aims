@@ -57,10 +57,20 @@ public:
   [[nodiscard]] KmerExactIndex finish();
 
 private:
+  // One flat 16-byte record per k-mer occurrence. Sorting these and grouping equal values is
+  // far cheaper in memory than a hash map of per-seed posting vectors.
+  struct OccurrenceEntry {
+    EncodedSeed value{0};
+    std::uint32_t record{0};          // index into sequences_
+    std::uint32_t position_strand{0}; // (position << 1) | strand
+  };
+
   struct LayerAccumulator {
     std::uint16_t k{0};
-    std::unordered_map<SeedKey, std::vector<index::Posting>> postings_by_key;
+    std::vector<OccurrenceEntry> entries;
   };
+
+  [[nodiscard]] FixedKIndex finish_layer(LayerAccumulator& layer) const;
 
   KmerBuildOptions options_{};
   std::uint64_t document_count_{0};

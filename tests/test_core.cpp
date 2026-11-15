@@ -606,6 +606,131 @@ void test_posting_block_codec_round_trip() {
   CHECK(encoded.size() < postings.size() * sizeof(aims::index::Posting));
 }
 
+void test_posting_block_codec_edge_cases() {
+  const std::vector<aims::index::Posting> postings = {
+      {.document_id = 7, .sequence_id = 2, .position = 0, .strand = aims::Strand::Reverse},
+      {.document_id = 7, .sequence_id = 2, .position = (1ULL << 62U), .strand = aims::Strand::Forward},
+      {.document_id = 7, .sequence_id = 9, .position = 5, .strand = aims::Strand::Forward},
+      {.document_id = 9, .sequence_id = 9, .position = 1, .strand = aims::Strand::Reverse},
+      {.document_id = 4000000000U, .sequence_id = 0xffffffffffffffffULL, .position = 3,
+       .strand = aims::Strand::Forward},
+  };
+  aims::codecs::PostingBlockCodec codec;
+  const auto encoded = codec.encode(postings);
+  CHECK(codec.decode(encoded, postings.size()) == postings);
+
+  bool rejected = false;
+  try {
+    const std::vector<aims::index::Posting> too_far = {
+        {.document_id = 0, .sequence_id = 0, .position = (1ULL << 63U)},
+    };
+    static_cast<void>(codec.encode(too_far));
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  CHECK(rejected);
+}
+
+void test_builder_sorts_postings_when_document_ids_are_out_of_record_order() {
+  const std::vector<aims::io::FastaRecord> records = {
+      {.name = "late", .sequence = "ACGTACGT", .document_id = 5, .sequence_id = 5},
+      {.name = "early", .sequence = "ACGTTTTT", .document_id = 1, .sequence_id = 1},
+  };
+  const auto index = aims::build::build_fixed_k_exact(records, 4);
+  const auto key = aims::SeedKey{
+      .value = aims::seeds::canonical_kmer("ACGT").value,
+      .family = aims::SeedFamily::Kmer,
+      .k = 4,
+  };
+  const auto id = index.dictionary.id(key);
+  CHECK(id.has_value());
+  const auto view = index.postings.fetch(*id);
+  const auto postings = view.span();
+  CHECK(postings.size() == 3);
+  CHECK(std::is_sorted(postings.begin(), postings.end()));
+  CHECK(postings.front().document_id == 1);
+  CHECK(index.dictionary.metadata(*id).document_frequency == 2);
+}
+
+void test_tie_aware_rank_ignores_identifier_tie_break() {
+  aims::query::CandidateAccumulator accumulator;
+  aims::instrumentation::QueryMetrics metrics;
+  // Documents 3, 1, 2 tie exactly; document 4 is strictly better; document 5 is worse.
+  for (const aims::DocumentId doc : {3U, 1U, 2U}) {
+    accumulator.add_posting({.document_id = doc, .sequence_id = doc}, 2.0, metrics);
+  }
+  accumulator.add_posting({.document_id = 4, .sequence_id = 4}, 5.0, metrics);
+  accumulator.add_posting({.document_id = 5, .sequence_id = 5}, 1.0, metrics);
+
+  const auto top = accumulator.top_k(2);
+  CHECK(top.size() == 2);
+  CHECK(top[0].document_id == 4);
+  CHECK(top[1].document_id == 1);
+  CHECK(accumulator.tie_aware_rank(4) == 1);
+  CHECK(accumulator.tie_aware_rank(1) == 2);
+  CHECK(accumulator.tie_aware_rank(3) == 2);
+  CHECK(accumulator.tie_aware_rank(5) == 5);
+  CHECK(accumulator.tie_aware_rank(99) == 0);
+  CHECK(accumulator.candidate_count() == 5);
+}
+
+void test_accumulator_scales_past_initial_table_size() {
+  aims::query::CandidateAccumulator accumulator;
+  aims::instrumentation::QueryMetrics metrics;
+  constexpr aims::DocumentId documents = 5000;
+  for (aims::DocumentId doc = 0; doc < documents; ++doc) {
+    for (aims::Position pos = 0; pos < 3; ++pos) {
+      const auto strand = (doc % 2U) == 0 ? aims::Strand::Forward : aims::Strand::Reverse;
+      accumulator.add_positional_posting(
+          {.document_id = doc, .sequence_id = doc, .position = 100 + pos, .strand = strand},
+          pos, 5, 1.0 + static_cast<double>(doc % 7U), metrics);
+    }
+  }
+  CHECK(accumulator.candidate_count() == documents);
+  CHECK(metrics.candidates_created == documents);
+  const auto top = accumulator.top_k(3);
+  CHECK(top.size() == 3);
+  // doc % 7 == 6 scores 3 * 7.0 on one diagonal; the smallest such document id wins ties.
+  CHECK(top[0].document_id == 6);
+  CHECK(top[0].supporting_seeds == 3);
+  CHECK(top[0].score == 21.0);
+}
+
+void test_checksum_policy_skip_still_validates_structure() {
+  std::vector<aims::io::FastaRecord> records = {
+      {.name = "r0", .sequence = "AACCGGTTACGT", .document_id = 0, .sequence_id = 0},
+  };
+  const std::vector<std::uint16_t> k_values = {4, 5};
+  const auto index = aims::build::build_kmer_exact(records, k_values);
+  const auto path = std::filesystem::temp_directory_path() / "aims_checksum_policy.aims";
+  aims::serialization::write_kmer_exact_index(path, index);
+  {
+    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+    file.seekg(-1, std::ios::end);
+    char byte = 0;
+    file.read(&byte, 1);
+    file.seekp(-1, std::ios::end);
+    byte = static_cast<char>(byte ^ 0x7f);
+    file.write(&byte, 1);
+  }
+  const auto skip = aims::serialization::ChecksumPolicy::Skip;
+  const auto loaded = aims::serialization::read_kmer_exact_index_mmap(path, 0, skip);
+  CHECK(loaded.layers.size() == 2);
+  CHECK(aims::serialization::read_kmer_exact_index(path, skip).layers.size() == 2);
+
+  // Truncating the payload must still be rejected without a checksum.
+  const auto size = std::filesystem::file_size(path);
+  std::filesystem::resize_file(path, size - 12);
+  bool rejected = false;
+  try {
+    static_cast<void>(aims::serialization::read_kmer_exact_index_mmap(path, 0, skip));
+  } catch (const std::exception&) {
+    rejected = true;
+  }
+  std::filesystem::remove(path);
+  CHECK(rejected);
+}
+
 void test_codecs_reject_out_of_range_varints() {
   std::vector<std::uint8_t> out_of_range(9, 0x80U);
   out_of_range.push_back(0x02U);
@@ -731,6 +856,11 @@ int main() {
   test_positional_diagonal_scoring_prefers_consistent_evidence();
   test_randomized_lookup_against_naive_map();
   test_corrupt_index_checksum_is_rejected();
+  test_posting_block_codec_edge_cases();
+  test_tie_aware_rank_ignores_identifier_tie_break();
+  test_accumulator_scales_past_initial_table_size();
+  test_checksum_policy_skip_still_validates_structure();
+  test_builder_sorts_postings_when_document_ids_are_out_of_record_order();
   test_delta_varint_codec_round_trip();
   test_posting_block_codec_round_trip();
   test_codecs_reject_out_of_range_varints();

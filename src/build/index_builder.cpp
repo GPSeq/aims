@@ -4,10 +4,11 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
-#include <unordered_map>
 #include <utility>
 
 #include "aims/codecs/posting_block_codec.hpp"
+#include "aims/seeds/dna.hpp"
+#include "aims/seeds/kmer_generator.hpp"
 
 namespace aims::build {
 namespace {
@@ -30,8 +31,6 @@ FrequencyClass classify_frequency(std::uint64_t cf, const FrequencyThresholds& t
   return FrequencyClass::VeryHot;
 }
 
-using PostingMap = std::unordered_map<SeedKey, std::vector<index::Posting>>;
-
 void validate_thread_count(const KmerBuildOptions& options) {
   if (options.thread_count == 0) {
     throw std::invalid_argument("thread_count must be greater than zero");
@@ -53,40 +52,6 @@ std::int64_t checked_parallel_layer_count(std::size_t size) {
   return static_cast<std::int64_t>(size);
 }
 
-void collect_fixed_k_postings(PostingMap& postings_by_key,
-                              std::span<const io::FastaRecord> records,
-                              std::uint16_t k) {
-  // KmerGenerator owns the DNA canonicalization and ambiguous-base splitting logic.
-  seeds::KmerGenerator generator;
-  // Phase 1 is k-mer only, canonicalized by default for exact DNA retrieval.
-  seeds::SeedGenerationParams params{
-      .family = SeedFamily::Kmer,
-      .k = k,
-      .canonical = true,
-  };
-
-  // Visit each reference sequence and emit its seed occurrences.
-  for (const auto& record : records) {
-    // Generate all valid canonical k-mers for the current reference sequence.
-    const auto occurrences = generator.generate(SequenceView{
-        .bases = record.sequence,
-        .document_id = record.document_id,
-        .sequence_id = record.sequence_id,
-        .name = record.name,
-    }, params);
-    // Convert seed occurrences into coordinate-aware posting entries.
-    for (const auto& occurrence : occurrences) {
-      // The map groups identical canonical seeds into one posting list.
-      postings_by_key[occurrence.key].push_back(index::Posting{
-          .document_id = occurrence.document_id,
-          .sequence_id = occurrence.sequence_id,
-          .position = occurrence.position,
-          .strand = occurrence.strand,
-      });
-    }
-  }
-}
-
 std::uint64_t document_frequency_for_sorted_postings(
     std::span<const index::Posting> posting_list) {
   std::uint64_t document_frequency = 0;
@@ -102,78 +67,6 @@ std::uint64_t document_frequency_for_sorted_postings(
   return document_frequency;
 }
 
-FixedKIndex build_fixed_k_from_postings(PostingMap postings_by_key,
-                                        std::uint16_t k,
-                                        std::uint64_t document_count,
-                                        const KmerBuildOptions& options) {
-  // Dictionary keys are stored separately from metadata for fast exact lookup.
-  std::vector<SeedKey> keys;
-  // Metadata records hold df/cf/cost estimates used by the planner.
-  std::vector<index::SeedMetadata> metadata;
-  // Posting blocks are encoded directly as each seed list is finalized.
-  std::vector<std::vector<std::uint8_t>> encoded_blocks;
-  std::vector<std::uint64_t> posting_counts;
-  // The codec is used at build time to estimate compressed bytes per seed.
-  codecs::PostingBlockCodec posting_codec;
-  // Reserve final arrays because the number of unique seeds is already known.
-  keys.reserve(postings_by_key.size());
-  metadata.reserve(postings_by_key.size());
-  encoded_blocks.reserve(postings_by_key.size());
-  posting_counts.reserve(postings_by_key.size());
-
-  // Move posting vectors out of the node-based accumulator before encoding. This releases hash
-  // nodes early and lets each raw posting vector be freed as soon as its compressed block exists.
-  std::vector<std::pair<SeedKey, std::vector<index::Posting>>> ordered_postings;
-  ordered_postings.reserve(postings_by_key.size());
-  for (auto& [key, posting_list] : postings_by_key) {
-    ordered_postings.push_back({key, std::move(posting_list)});
-  }
-  postings_by_key.clear();
-  postings_by_key.rehash(0);
-  std::sort(ordered_postings.begin(), ordered_postings.end(),
-            [](const auto& lhs, const auto& rhs) {
-              return lhs.first < rhs.first;
-            });
-
-  // Convert the hash accumulator into deterministic dictionary and posting arrays.
-  for (auto& [key, posting_list] : ordered_postings) {
-    // Sorting is required for deterministic output and delta compression.
-    if (!std::is_sorted(posting_list.begin(), posting_list.end())) {
-      std::sort(posting_list.begin(), posting_list.end());
-    }
-    const auto document_frequency = document_frequency_for_sorted_postings(posting_list);
-    const auto collection_frequency = posting_list.size();
-    auto encoded = posting_codec.encode(posting_list);
-    const auto encoded_size = encoded.size();
-    // Store this seed key in sorted order.
-    keys.push_back(key);
-    // Store planner-visible metadata for this seed.
-    metadata.push_back(index::SeedMetadata{
-        .document_frequency = document_frequency,
-        .collection_frequency = collection_frequency,
-        .estimated_posting_bytes = encoded_size,
-        .frequency_class = classify_frequency(collection_frequency, options.frequency_thresholds),
-    });
-    posting_counts.push_back(collection_frequency);
-    encoded_blocks.push_back(std::move(encoded));
-    // Do not retain raw coordinates while later seed lists are being encoded.
-    std::vector<index::Posting>().swap(posting_list);
-  }
-
-  // Assemble the fixed-k index layer.
-  FixedKIndex index;
-  // Record the k value so query metrics and serialization can label this layer.
-  index.k = k;
-  // In this prototype each input record is treated as one document.
-  index.document_count = document_count;
-  // Build the exact dictionary with deterministic keys and metadata.
-  index.dictionary.build(std::move(keys), std::move(metadata));
-  // Build the posting store from already compressed blocks.
-  index.postings.build_encoded(std::move(encoded_blocks), std::move(posting_counts));
-  // Return a complete exact retrieval layer.
-  return index;
-}
-
 } // namespace
 
 FixedKIndex build_fixed_k_exact(std::span<const io::FastaRecord> records, std::uint16_t k) {
@@ -183,11 +76,9 @@ FixedKIndex build_fixed_k_exact(std::span<const io::FastaRecord> records, std::u
 FixedKIndex build_fixed_k_exact(std::span<const io::FastaRecord> records,
                                 std::uint16_t k,
                                 const KmerBuildOptions& options) {
-  validate_thread_count(options);
-  // Group raw positional postings by canonical seed key before building compact arrays.
-  PostingMap postings_by_key;
-  collect_fixed_k_postings(postings_by_key, records, k);
-  return build_fixed_k_from_postings(std::move(postings_by_key), k, records.size(), options);
+  const std::uint16_t k_values[] = {k};
+  auto index = build_kmer_exact(records, k_values, options);
+  return std::move(index.layers.front());
 }
 
 KmerExactIndexBuilder::KmerExactIndexBuilder(std::span<const std::uint16_t> k_values,
@@ -200,7 +91,7 @@ KmerExactIndexBuilder::KmerExactIndexBuilder(std::span<const std::uint16_t> k_va
   }
   layers_.reserve(k_values.size());
   for (const auto k : k_values) {
-    layers_.push_back(LayerAccumulator{.k = k});
+    layers_.push_back(LayerAccumulator{.k = k, .entries = {}});
   }
 }
 
@@ -208,8 +99,18 @@ void KmerExactIndexBuilder::add_records(std::span<const io::FastaRecord> records
   if (records.empty()) {
     return;
   }
+  const auto first_record = sequences_.size();
+  if (first_record + records.size() > std::numeric_limits<std::uint32_t>::max()) {
+    throw std::length_error("too many reference records for the index builder");
+  }
+  std::size_t total_bases = 0;
   sequences_.reserve(sequences_.size() + records.size());
   for (const auto& record : records) {
+    // Positions are packed with the strand into 32 bits during construction.
+    if (record.sequence.size() > (std::size_t{1} << 31U)) {
+      throw std::length_error("reference sequence longer than 2^31 bases: " + record.name);
+    }
+    total_bases += record.sequence.size();
     sequences_.push_back(SequenceMetadata{
         .document_id = record.document_id,
         .sequence_id = record.sequence_id,
@@ -220,36 +121,118 @@ void KmerExactIndexBuilder::add_records(std::span<const io::FastaRecord> records
   document_count_ += records.size();
   const auto layer_count = checked_parallel_layer_count(layers_.size());
 #ifdef AIMS_HAS_OPENMP
-#pragma omp parallel for schedule(static) num_threads(static_cast<int>(options_.thread_count)) \
+#pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(options_.thread_count)) \
     if (options_.thread_count > 1 && layers_.size() > 1)
 #endif
   for (std::int64_t i = 0; i < layer_count; ++i) {
     auto& layer = layers_[static_cast<std::size_t>(i)];
-    collect_fixed_k_postings(layer.postings_by_key, records, layer.k);
+    if (!seeds::can_encode_k(layer.k)) {
+      continue;
+    }
+    // Grow geometrically: exact per-chunk reserves would copy the array once per chunk.
+    const auto needed = layer.entries.size() + total_bases;
+    if (needed > layer.entries.capacity()) {
+      layer.entries.reserve(std::max(needed, layer.entries.capacity() + layer.entries.capacity() / 2U));
+    }
+    for (std::size_t r = 0; r < records.size(); ++r) {
+      const auto record_index = static_cast<std::uint32_t>(first_record + r);
+      seeds::visit_kmers(records[r].sequence, layer.k, true,
+                         [&](EncodedSeed value, Position position, Strand strand) {
+                           layer.entries.push_back(OccurrenceEntry{
+                               .value = value,
+                               .record = record_index,
+                               .position_strand = static_cast<std::uint32_t>(
+                                   (position << 1U) | static_cast<Position>(strand)),
+                           });
+                         });
+    }
   }
 }
 
-KmerExactIndex KmerExactIndexBuilder::finish() {
-  // The top-level index stores shared sequence metadata plus one layer per k.
-  KmerExactIndex index;
-  // Record document count once for planner IDF calculations.
+FixedKIndex KmerExactIndexBuilder::finish_layer(LayerAccumulator& layer) const {
+  auto& entries = layer.entries;
+  // Order by seed value, then by generation order (record, position) so each run is already
+  // in posting order whenever document IDs increase with record order.
+  std::sort(entries.begin(), entries.end(), [](const auto& lhs, const auto& rhs) {
+    if (lhs.value != rhs.value) {
+      return lhs.value < rhs.value;
+    }
+    if (lhs.record != rhs.record) {
+      return lhs.record < rhs.record;
+    }
+    return lhs.position_strand < rhs.position_strand;
+  });
+
+  std::vector<SeedKey> keys;
+  std::vector<index::SeedMetadata> metadata;
+  std::vector<std::uint8_t> blob;
+  std::vector<std::uint64_t> offsets{0};
+  std::vector<std::uint64_t> posting_counts;
+  blob.reserve(entries.size() * 4U);
+  codecs::PostingBlockCodec posting_codec;
+  std::vector<index::Posting> run;
+
+  for (std::size_t begin = 0; begin < entries.size();) {
+    const auto value = entries[begin].value;
+    auto end = begin + 1U;
+    while (end < entries.size() && entries[end].value == value) {
+      ++end;
+    }
+    run.clear();
+    for (auto i = begin; i < end; ++i) {
+      const auto& entry = entries[i];
+      const auto& sequence = sequences_[entry.record];
+      run.push_back(index::Posting{
+          .document_id = sequence.document_id,
+          .sequence_id = sequence.sequence_id,
+          .position = static_cast<Position>(entry.position_strand >> 1U),
+          .strand = static_cast<Strand>(entry.position_strand & 1U),
+      });
+    }
+    // Sorting is required for deterministic output and delta compression.
+    if (!std::is_sorted(run.begin(), run.end())) {
+      std::sort(run.begin(), run.end());
+    }
+    const auto before = blob.size();
+    posting_codec.encode_append(run, blob);
+    const auto collection_frequency = static_cast<std::uint64_t>(run.size());
+    keys.push_back(SeedKey{.value = value, .family = SeedFamily::Kmer, .k = layer.k});
+    metadata.push_back(index::SeedMetadata{
+        .document_frequency = document_frequency_for_sorted_postings(run),
+        .collection_frequency = collection_frequency,
+        .estimated_posting_bytes = blob.size() - before,
+        .frequency_class = classify_frequency(collection_frequency, options_.frequency_thresholds),
+    });
+    offsets.push_back(blob.size());
+    posting_counts.push_back(collection_frequency);
+    begin = end;
+  }
+  std::vector<OccurrenceEntry>().swap(entries);
+  blob.shrink_to_fit();
+
+  FixedKIndex index;
+  index.k = layer.k;
   index.document_count = document_count_;
-  index.sequences = std::move(sequences_);
-  // Allocate all requested k layers.
+  index.dictionary.build(std::move(keys), std::move(metadata));
+  index.postings.build_contiguous(std::move(blob), std::move(offsets), std::move(posting_counts));
+  return index;
+}
+
+KmerExactIndex KmerExactIndexBuilder::finish() {
+  KmerExactIndex index;
+  index.document_count = document_count_;
   index.layers.resize(layers_.size());
   // Build each fixed-k layer independently so ablation and per-k metrics remain clean.
   const auto layer_count = checked_parallel_layer_count(layers_.size());
 #ifdef AIMS_HAS_OPENMP
-#pragma omp parallel for schedule(static) num_threads(static_cast<int>(options_.thread_count)) \
+#pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(options_.thread_count)) \
     if (options_.thread_count > 1 && layers_.size() > 1)
 #endif
   for (std::int64_t i = 0; i < layer_count; ++i) {
-    auto& layer = layers_[static_cast<std::size_t>(i)];
     index.layers[static_cast<std::size_t>(i)] =
-        build_fixed_k_from_postings(std::move(layer.postings_by_key), layer.k, document_count_,
-                                    options_);
+        finish_layer(layers_[static_cast<std::size_t>(i)]);
   }
-  // Return the complete multi-k exact index.
+  index.sequences = std::move(sequences_);
   return index;
 }
 

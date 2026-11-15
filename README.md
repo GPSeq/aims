@@ -94,6 +94,7 @@ build-release/aims_query --index index.aims --query queries.fa --topk 10 --emit 
 | `--emit jsonl\|tsv` | no | Output format, default `jsonl`. |
 | `--out path` | no | Write query metrics to a file instead of stdout. |
 | `--mmap` | no | Memory-map the index so compressed posting blocks stay file-backed. |
+| `--skip-checksum` | no | Skip the whole-file checksum at load; structural checks still apply. Fastest with `--mmap`. |
 | `--posting-cache-blocks N` | no | Cache recently decoded posting blocks; trades memory for repeated-query speed. |
 | `--posting-cache-bytes N` | no | Bound the decoded posting cache by bytes; combines with the block limit. |
 | `--threads N` | no | Number of async query workers, default `1`. |
@@ -128,9 +129,10 @@ build-omp/aims_bench --ref refs.fa --query queries.fa --truth truth.tsv --k 15,1
 | `--query queries.fa` | yes | FASTA or FASTQ query records. |
 | `--k 15,19,23` | yes | Comma-separated k-mer layers to build and query. |
 | `--topk N` | no | Number of ranked candidates used for recall metrics, default `10`. |
-| `--truth truth.tsv` | no | Truth table used for top-1/top-5/top-10 recall. |
+| `--truth truth.tsv` | no | Truth table used for top-1/top-5/top-10 recall and their tie-aware variants. |
 | `--dataset name` | no | Dataset label in the benchmark JSON, default `synthetic_kmer_fixture`. |
 | `--mmap` | no | Reload the temporary serialized index through the mmap reader. |
+| `--skip-checksum` | no | Skip the whole-file checksum when reloading; reported as `checksum_policy`. |
 | `--posting-cache-blocks N` | no | Cache decoded posting blocks after loading. |
 | `--posting-cache-bytes N` | no | Bound decoded posting cache memory in bytes. |
 | `--cache-mode disabled\|cold\|warm` | no | Cache methodology; warm performs an unmeasured preload pass. |
@@ -159,7 +161,7 @@ build/aims_query --index /tmp/aims_kmer_fixture.aims --query tests/data/kmer_que
 build/aims_bench --ref tests/data/kmer_refs.fa --query tests/data/kmer_queries.fa --truth tests/data/kmer_truth.tsv --k 5,7 --topk 3
 ```
 
-`aims_query` emits per-query metrics, per-k accounting, and structured `topk_results`. `aims_bench` emits an aggregate `BenchmarkResult` JSON object with top-1/top-5/top-10 recall when a truth TSV is provided.
+`aims_query` emits per-query metrics, per-k accounting, and structured `topk_results`. `aims_bench` emits an aggregate `BenchmarkResult` JSON object with top-1/top-5/top-10 recall when a truth TSV is provided. The `*_tie_aware_recall` fields do not penalise exact score ties broken only by identifier, such as identical transcript isoforms.
 
 Generate a larger deterministic stress fixture:
 

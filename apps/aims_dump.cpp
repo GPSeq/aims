@@ -26,7 +26,7 @@ bool has_flag(int argc, char** argv, const std::string& name) {
 }
 
 void print_help(std::ostream& out) {
-  out << "Usage: aims_dump --index index.aims [--mmap]\n"
+  out << "Usage: aims_dump --index index.aims [--mmap] [--skip-checksum]\n"
       << "Prints KmerExactIndex metadata for exact_retrieval inspection.\n";
 }
 
@@ -39,9 +39,13 @@ int main(int argc, char** argv) {
       return 0;
     }
     const auto path = std::filesystem::path(require_arg(argc, argv, "--index"));
+    const auto checksum_policy = has_flag(argc, argv, "--skip-checksum")
+                                     ? aims::serialization::ChecksumPolicy::Skip
+                                     : aims::serialization::ChecksumPolicy::Verify;
     const auto index = has_flag(argc, argv, "--mmap")
-                           ? aims::serialization::read_kmer_exact_index_mmap(path)
-                           : aims::serialization::read_kmer_exact_index(path);
+                           ? aims::serialization::read_kmer_exact_index_mmap(path, 0,
+                                                                             checksum_policy)
+                           : aims::serialization::read_kmer_exact_index(path, checksum_policy);
     std::cout << "format\tKmerExactIndex\n";
     std::cout << "comparison_stage\texact_retrieval\n";
     std::cout << "source_uri\t" << index.source_uri << '\n';

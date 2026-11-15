@@ -46,6 +46,7 @@
     },
     "cache_mode": { "type": "string", "enum": ["disabled", "cold", "warm"] },
     "loading_mode": { "type": "string", "enum": ["copy", "mmap"] },
+    "checksum_policy": { "type": "string", "enum": ["verify", "skip"] },
     "repeats": { "type": "integer", "minimum": 1 },
     "index": {
       "type": "object",
@@ -117,7 +118,10 @@
         "truth_queries": { "type": "integer", "minimum": 0 },
         "top1_recall": { "type": "number", "minimum": 0, "maximum": 1 },
         "top5_recall": { "type": "number", "minimum": 0, "maximum": 1 },
-        "top10_recall": { "type": "number", "minimum": 0, "maximum": 1 }
+        "top10_recall": { "type": "number", "minimum": 0, "maximum": 1 },
+        "top1_tie_aware_recall": { "type": "number", "minimum": 0, "maximum": 1 },
+        "top5_tie_aware_recall": { "type": "number", "minimum": 0, "maximum": 1 },
+        "top10_tie_aware_recall": { "type": "number", "minimum": 0, "maximum": 1 }
       },
       "additionalProperties": false
     }

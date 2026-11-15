@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <unordered_map>
 #include <vector>
 
 #include "aims/index/postings.hpp"
@@ -66,22 +65,15 @@ public:
    * @return Candidate records sorted by score, supporting seeds, and stable identifiers.
    */
   [[nodiscard]] std::vector<CandidateScore> top_k(std::uint32_t k) const;
+  /**
+   * Tie-aware rank of a document: 1 + the number of candidates strictly better than the
+   * document's best candidate on (score, supporting seeds), or 0 if it is not a candidate.
+   */
+  [[nodiscard]] std::uint64_t tie_aware_rank(DocumentId document_id) const noexcept;
   [[nodiscard]] std::uint64_t candidate_count() const noexcept;
   [[nodiscard]] std::uint64_t estimated_bytes() const noexcept;
 
 private:
-  struct CandidateKey {
-    DocumentId document_id{0};
-    SequenceId sequence_id{0};
-    Strand strand{Strand::Forward};
-
-    friend bool operator==(const CandidateKey&, const CandidateKey&) = default;
-  };
-
-  struct CandidateKeyHash {
-    [[nodiscard]] std::size_t operator()(const CandidateKey& key) const noexcept;
-  };
-
   struct CandidateEntry {
     CandidateScore score{};
     std::uint32_t base_support{0};
@@ -90,25 +82,34 @@ private:
     double best_diagonal_score{0.0};
   };
 
-  struct DiagonalKey {
-    CandidateKey candidate{};
+  // Flat open-addressing tables. Candidates live densely in entries_; candidate_slots_ maps a
+  // hashed (document, sequence, strand) key to an entries_ index. Diagonal bins are keyed by
+  // (entries_ index, diagonal), which is smaller and cheaper to hash than the full key.
+  static constexpr std::uint32_t empty_slot = 0xffffffffU;
+
+  struct DiagonalSlot {
     std::uint64_t diagonal{0};
-
-    friend bool operator==(const DiagonalKey&, const DiagonalKey&) = default;
-  };
-
-  struct DiagonalKeyHash {
-    [[nodiscard]] std::size_t operator()(const DiagonalKey& key) const noexcept;
-  };
-
-  struct DiagonalScore {
-    std::uint32_t supporting_seeds{0};
     double score{0.0};
+    std::uint32_t candidate{empty_slot};
+    std::uint32_t supporting_seeds{0};
   };
+
+  [[nodiscard]] static std::uint64_t candidate_hash(DocumentId document_id,
+                                                    SequenceId sequence_id,
+                                                    Strand strand) noexcept;
+  // Returns the entries_ index for the posting's candidate, creating it when allowed, or
+  // empty_slot when the candidate budget refuses a new candidate.
+  [[nodiscard]] std::uint32_t find_or_create_candidate(const index::Posting& posting,
+                                                       bool& created);
+  void grow_candidate_slots();
+  void grow_diagonal_slots();
+  [[nodiscard]] DiagonalSlot& diagonal_bin(std::uint32_t candidate, std::uint64_t diagonal);
 
   CandidateAccumulatorOptions options_{};
-  std::unordered_map<CandidateKey, CandidateEntry, CandidateKeyHash> candidates_{};
-  std::unordered_map<DiagonalKey, DiagonalScore, DiagonalKeyHash> diagonals_{};
+  std::vector<CandidateEntry> entries_{};
+  std::vector<std::uint32_t> candidate_slots_{};
+  std::vector<DiagonalSlot> diagonal_slots_{};
+  std::size_t diagonal_count_{0};
 };
 
 } // namespace aims::query

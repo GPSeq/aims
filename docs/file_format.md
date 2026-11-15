@@ -33,22 +33,33 @@ Readers must reject unknown magic values, unsupported versions, inconsistent off
 All length and offset checks are subtraction-based to avoid integer-wraparound accepting malformed
 files. Posting decoders also reject out-of-range varints and coordinate delta overflow.
 
-## Current KmerExactIndex Payload
+## Current KmerExactIndex Payload (format version 2)
 
-The current baseline writer stores:
+The current baseline writer stores (all fixed-width integers little-endian, varints are LEB128):
 
-1. global metadata: document count and number of k-mer layers
+1. global metadata: document count and number of k-mer layers, source URI/checksum, build command
 2. reference sequence metadata: document ID, sequence ID, name, length
-3. per-layer metadata: `k`, document count, distinct seed count
-4. dictionary records: seed key, seed family, k, df, cf, estimated posting bytes, frequency class
-5. compressed posting blocks: posting count, encoded byte count, delta-varint-like row encoding for document ID, sequence ID, position, strand
-6. checksum footer over the header and payload
+3. per layer:
+   1. layer header: `k` (u16), seed family (u8), reserved (u8), document count (u64), seed count (u64)
+   2. seed keys: `seed count` x u64 canonical values, strictly increasing (family and `k` come from the layer header)
+   3. seed metadata: u64 byte length, then per seed `varint df`, `varint cf`, `u8 frequency class`, `varint encoded block size`; `cf` is also the block's posting count and block offsets are the prefix sums of the sizes
+   4. posting region: u64 byte length, then all encoded posting blocks concatenated in seed order
+4. checksum footer: XXH64 (seed 0) over the header and payload
+
+Posting blocks store three varints per posting:
+
+1. document ID: absolute for the first posting, otherwise the delta from the previous posting
+2. sequence ID: the delta when the document repeats, otherwise `zigzag(sequence_id - document_id)`
+3. `(position_part << 1) | strand`, where `position_part` is the delta when the sequence repeats and the absolute position otherwise
+
+Version 1 files (fixed-width dictionary records, per-block directory entries, FNV-1a footer) are
+rejected with `unsupported AIMS index version`; rebuild them with `aims_build`.
 
 This format is exact retrieval only. It does not contain router summaries or alignment output.
 
 ## Loading Modes
 
-The standard reader copies compressed posting blocks into owned memory. The mmap reader keeps posting blocks as references into a mapped index file and decodes blocks lazily during query execution. Both readers validate the same checksum footer before exposing the index.
+The standard reader reads the file into one shared buffer and posting blocks reference it without per-block copies. The mmap reader keeps posting blocks as references into the mapped index file. Both decode blocks lazily during query execution. Both readers validate the same checksum footer before exposing the index.
 
 Serialization uses a backing-store-neutral compressed-block view. An index loaded with either the
 copy reader or mmap reader can therefore be serialized again without decoding and recompressing

@@ -28,3 +28,13 @@ string(JSON top1_recall ERROR_VARIABLE recall_error GET "${bench_stdout}" metric
 if(recall_error OR top1_recall LESS 0 OR top1_recall GREATER 1)
   message(FATAL_ERROR "invalid benchmark recall: ${recall_error}: ${bench_stdout}")
 endif()
+
+string(JSON tie_recall ERROR_VARIABLE tie_error GET "${bench_stdout}" metrics top10_tie_aware_recall)
+if(tie_error OR tie_recall LESS top1_recall OR tie_recall GREATER 1)
+  message(FATAL_ERROR "invalid tie-aware recall: ${tie_error}: ${bench_stdout}")
+endif()
+
+string(JSON checksum_policy ERROR_VARIABLE checksum_error GET "${bench_stdout}" checksum_policy)
+if(checksum_error OR NOT checksum_policy STREQUAL "verify")
+  message(FATAL_ERROR "unexpected checksum policy: ${checksum_error}: ${bench_stdout}")
+endif()

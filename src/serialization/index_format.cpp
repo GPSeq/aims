@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -19,19 +21,153 @@
 namespace aims::serialization {
 namespace {
 
-constexpr std::uint64_t checksum_prime = 1099511628211ULL;
+// Streaming XXH64. Byte-at-a-time FNV-1a ran at ~0.3 GB/s and dominated index loading; this
+// processes four independent 64-bit lanes per 32-byte stripe.
+class Xxh64 {
+public:
+  explicit Xxh64(std::uint64_t seed) noexcept
+      : lanes_{seed + p1 + p2, seed + p2, seed, seed - p1}, seed_(seed) {}
 
-void checksum_append(std::uint64_t& checksum, std::uint8_t byte) noexcept {
-  checksum ^= byte;
-  checksum *= checksum_prime;
-}
+  void update(std::span<const std::uint8_t> bytes) noexcept {
+    const auto* data = bytes.data();
+    auto size = bytes.size();
+    total_ += size;
+    if (buffered_ != 0) {
+      const auto take = std::min<std::size_t>(size, stripe - buffered_);
+      std::memcpy(buffer_.data() + buffered_, data, take);
+      buffered_ += take;
+      data += take;
+      size -= take;
+      if (buffered_ < stripe) {
+        return;
+      }
+      consume_stripe(buffer_.data());
+      buffered_ = 0;
+    }
+    while (size >= stripe) {
+      consume_stripe(data);
+      data += stripe;
+      size -= stripe;
+    }
+    if (size != 0) {
+      std::memcpy(buffer_.data(), data, size);
+      buffered_ = size;
+    }
+  }
+
+  [[nodiscard]] std::uint64_t finish() const noexcept {
+    std::uint64_t hash = 0;
+    if (total_ >= stripe) {
+      hash = rotl(lanes_[0], 1) + rotl(lanes_[1], 7) + rotl(lanes_[2], 12) + rotl(lanes_[3], 18);
+      for (const auto lane : lanes_) {
+        hash ^= round(0, lane);
+        hash = hash * p1 + p4;
+      }
+    } else {
+      hash = seed_ + p5;
+    }
+    hash += total_;
+    const auto* data = buffer_.data();
+    auto size = buffered_;
+    while (size >= 8U) {
+      hash ^= round(0, load64(data));
+      hash = rotl(hash, 27) * p1 + p4;
+      data += 8;
+      size -= 8;
+    }
+    if (size >= 4U) {
+      hash ^= static_cast<std::uint64_t>(load32(data)) * p1;
+      hash = rotl(hash, 23) * p2 + p3;
+      data += 4;
+      size -= 4;
+    }
+    while (size != 0) {
+      hash ^= static_cast<std::uint64_t>(*data) * p5;
+      hash = rotl(hash, 11) * p1;
+      ++data;
+      --size;
+    }
+    hash ^= hash >> 33U;
+    hash *= p2;
+    hash ^= hash >> 29U;
+    hash *= p3;
+    hash ^= hash >> 32U;
+    return hash;
+  }
+
+private:
+  static constexpr std::uint64_t p1 = 0x9E3779B185EBCA87ULL;
+  static constexpr std::uint64_t p2 = 0xC2B2AE3D27D4EB4FULL;
+  static constexpr std::uint64_t p3 = 0x165667B19E3779F9ULL;
+  static constexpr std::uint64_t p4 = 0x85EBCA77C2B2AE63ULL;
+  static constexpr std::uint64_t p5 = 0x27D4EB2F165667C5ULL;
+  static constexpr std::size_t stripe = 32;
+
+  static constexpr std::uint64_t rotl(std::uint64_t value, unsigned bits) noexcept {
+    return (value << bits) | (value >> (64U - bits));
+  }
+  static constexpr std::uint64_t round(std::uint64_t acc, std::uint64_t input) noexcept {
+    acc += input * p2;
+    acc = rotl(acc, 31);
+    return acc * p1;
+  }
+  static std::uint64_t load64(const std::uint8_t* data) noexcept {
+    std::uint64_t value = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+      value |= static_cast<std::uint64_t>(data[i]) << (8U * i);
+    }
+    return value;
+  }
+  static std::uint32_t load32(const std::uint8_t* data) noexcept {
+    std::uint32_t value = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+      value |= static_cast<std::uint32_t>(data[i]) << (8U * i);
+    }
+    return value;
+  }
+  void consume_stripe(const std::uint8_t* data) noexcept {
+    for (std::size_t lane = 0; lane < 4; ++lane) {
+      lanes_[lane] = round(lanes_[lane], load64(data + lane * 8U));
+    }
+  }
+
+  std::array<std::uint64_t, 4> lanes_;
+  std::array<std::uint8_t, stripe> buffer_{};
+  std::size_t buffered_{0};
+  std::uint64_t total_{0};
+  std::uint64_t seed_;
+};
 
 std::uint64_t checksum_bytes(std::span<const std::uint8_t> bytes) noexcept {
-  std::uint64_t checksum = checksum_seed;
-  for (const auto byte : bytes) {
-    checksum_append(checksum, byte);
+  Xxh64 hasher(checksum_seed);
+  hasher.update(bytes);
+  return hasher.finish();
+}
+
+void append_varint(std::vector<std::uint8_t>& out, std::uint64_t value) {
+  while (value >= 0x80U) {
+    out.push_back(static_cast<std::uint8_t>((value & 0x7fU) | 0x80U));
+    value >>= 7U;
   }
-  return checksum;
+  out.push_back(static_cast<std::uint8_t>(value));
+}
+
+std::uint64_t read_varint(std::span<const std::uint8_t> bytes, std::size_t& offset) {
+  std::uint64_t value = 0;
+  for (std::uint32_t shift = 0; shift < 64U; shift += 7U) {
+    if (offset >= bytes.size()) {
+      throw std::runtime_error("truncated AIMS index varint");
+    }
+    const auto byte = bytes[offset++];
+    if (shift == 63U && (byte & 0x7eU) != 0) {
+      throw std::runtime_error("AIMS index varint exceeds uint64 range");
+    }
+    value |= static_cast<std::uint64_t>(byte & 0x7fU) << shift;
+    if ((byte & 0x80U) == 0) {
+      return value;
+    }
+  }
+  throw std::runtime_error("invalid AIMS index varint");
 }
 
 template <typename UInt>
@@ -56,7 +192,7 @@ UInt read_le(std::span<const std::uint8_t> bytes, std::size_t& offset) {
   }
   UInt value = 0;
   for (std::size_t i = 0; i < sizeof(UInt); ++i) {
-    value |= static_cast<UInt>(bytes[offset + i]) << (i * 8U);
+    value = static_cast<UInt>(value | (static_cast<UInt>(bytes[offset + i]) << (i * 8U)));
   }
   offset += sizeof(UInt);
   return value;
@@ -135,13 +271,22 @@ SeedFamily seed_family_from_byte(std::uint8_t value) {
   }
 }
 
-std::vector<std::uint8_t> read_file(const std::filesystem::path& path) {
-  std::ifstream in(path, std::ios::binary);
+std::shared_ptr<const std::vector<std::uint8_t>> read_file(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) {
     throw std::runtime_error("failed to open AIMS index: " + path.string());
   }
-  return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in),
-                                   std::istreambuf_iterator<char>());
+  const auto end = in.tellg();
+  if (end < 0) {
+    throw std::runtime_error("failed to size AIMS index: " + path.string());
+  }
+  auto bytes = std::make_shared<std::vector<std::uint8_t>>(static_cast<std::size_t>(end));
+  in.seekg(0);
+  in.read(reinterpret_cast<char*>(bytes->data()), static_cast<std::streamsize>(bytes->size()));
+  if (!in) {
+    throw std::runtime_error("failed while reading AIMS index: " + path.string());
+  }
+  return bytes;
 }
 
 std::string read_string(std::span<const std::uint8_t> bytes, std::size_t& offset) {
@@ -158,8 +303,8 @@ std::string read_string(std::span<const std::uint8_t> bytes, std::size_t& offset
 
 build::KmerExactIndex parse_kmer_exact_index(std::span<const std::uint8_t> bytes,
                                              std::shared_ptr<const void> block_owner,
-                                             bool copy_posting_blocks,
-                                             std::uint64_t decoded_block_cache_size) {
+                                             std::uint64_t decoded_block_cache_size,
+                                             ChecksumPolicy checksum_policy) {
   if (bytes.size() < 60) {
     throw std::runtime_error("AIMS index is too small");
   }
@@ -180,12 +325,14 @@ build::KmerExactIndex parse_kmer_exact_index(std::span<const std::uint8_t> bytes
     throw std::runtime_error("invalid AIMS checksum footer offset");
   }
 
-  std::size_t checksum_offset = footer_offset;
-  const auto stored_checksum = read_le<std::uint64_t>(bytes, checksum_offset);
-  const auto computed_checksum =
-      checksum_bytes(std::span<const std::uint8_t>(bytes.data(), footer_offset));
-  if (stored_checksum != computed_checksum) {
-    throw std::runtime_error("AIMS index checksum validation failed");
+  if (checksum_policy == ChecksumPolicy::Verify) {
+    std::size_t checksum_offset = footer_offset;
+    const auto stored_checksum = read_le<std::uint64_t>(bytes, checksum_offset);
+    const auto computed_checksum =
+        checksum_bytes(std::span<const std::uint8_t>(bytes.data(), footer_offset));
+    if (stored_checksum != computed_checksum) {
+      throw std::runtime_error("AIMS index checksum validation failed");
+    }
   }
 
   build::KmerExactIndex index;
@@ -220,95 +367,110 @@ build::KmerExactIndex parse_kmer_exact_index(std::span<const std::uint8_t> bytes
     throw std::runtime_error("AIMS layer count is too large for this platform");
   }
   index.layers.reserve(static_cast<std::size_t>(layer_count));
+  // Dictionary hash tables are built after parsing, one thread per layer: construction is
+  // dominated by random-access cache misses, so layers overlap well.
+  std::vector<std::vector<SeedKey>> pending_keys;
+  std::vector<std::vector<index::SeedMetadata>> pending_metadata;
 
   for (std::uint64_t layer_index = 0; layer_index < layer_count; ++layer_index) {
     build::FixedKIndex layer;
     layer.k = read_le<std::uint16_t>(bytes, offset);
-    static_cast<void>(read_le<std::uint16_t>(bytes, offset));
+    const auto family = seed_family_from_byte(read_le<std::uint8_t>(bytes, offset));
+    static_cast<void>(read_le<std::uint8_t>(bytes, offset));
     layer.document_count = read_le<std::uint64_t>(bytes, offset);
-    const auto dictionary_count = read_le<std::uint64_t>(bytes, offset);
-    if (dictionary_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
-      throw std::runtime_error("AIMS dictionary is too large for this platform");
+    const auto seed_count = read_le<std::uint64_t>(bytes, offset);
+    if (seed_count > (bytes.size() - offset) / sizeof(std::uint64_t)) {
+      throw std::runtime_error("AIMS dictionary is truncated");
     }
+    const auto count = static_cast<std::size_t>(seed_count);
 
+    // Fixed-width sorted seed values.
     std::vector<SeedKey> keys;
-    std::vector<index::SeedMetadata> metadata;
-    keys.reserve(static_cast<std::size_t>(dictionary_count));
-    metadata.reserve(static_cast<std::size_t>(dictionary_count));
-    for (std::uint64_t i = 0; i < dictionary_count; ++i) {
-      auto key = SeedKey{};
-      key.value = read_le<std::uint64_t>(bytes, offset);
-      key.family = seed_family_from_byte(read_le<std::uint8_t>(bytes, offset));
-      key.k = read_le<std::uint16_t>(bytes, offset);
-      keys.push_back(key);
+    keys.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      std::uint64_t value = 0;
+      const auto* data = bytes.data() + offset + i * sizeof(std::uint64_t);
+      for (unsigned b = 0; b < 8U; ++b) {
+        value |= static_cast<std::uint64_t>(data[b]) << (8U * b);
+      }
+      if (i != 0 && value <= keys.back().value) {
+        throw std::runtime_error("AIMS dictionary keys are not strictly increasing");
+      }
+      keys.push_back(SeedKey{.value = value, .family = family, .k = layer.k});
+    }
+    offset += count * sizeof(std::uint64_t);
 
+    // Varint metadata stream: df, cf (== posting count), frequency class, encoded block size.
+    const auto metadata_bytes = read_le<std::uint64_t>(bytes, offset);
+    if (metadata_bytes > bytes.size() - offset) {
+      throw std::runtime_error("AIMS seed metadata is truncated");
+    }
+    const auto metadata_span =
+        bytes.subspan(offset, static_cast<std::size_t>(metadata_bytes));
+    std::size_t metadata_offset = 0;
+    std::vector<index::SeedMetadata> metadata;
+    std::vector<std::uint64_t> block_offsets;
+    std::vector<std::uint64_t> posting_counts;
+    metadata.reserve(count);
+    block_offsets.reserve(count + 1U);
+    posting_counts.reserve(count);
+    block_offsets.push_back(0);
+    for (std::size_t i = 0; i < count; ++i) {
       auto item = index::SeedMetadata{};
-      item.document_frequency = read_le<std::uint64_t>(bytes, offset);
-      item.collection_frequency = read_le<std::uint64_t>(bytes, offset);
-      item.estimated_posting_bytes = read_le<std::uint64_t>(bytes, offset);
-      item.frequency_class = frequency_class_from_byte(read_le<std::uint8_t>(bytes, offset));
+      item.document_frequency = read_varint(metadata_span, metadata_offset);
+      item.collection_frequency = read_varint(metadata_span, metadata_offset);
+      if (metadata_offset >= metadata_span.size()) {
+        throw std::runtime_error("AIMS seed metadata is truncated");
+      }
+      item.frequency_class = frequency_class_from_byte(metadata_span[metadata_offset++]);
+      item.estimated_posting_bytes = read_varint(metadata_span, metadata_offset);
+      if (item.document_frequency > item.collection_frequency ||
+          item.estimated_posting_bytes >
+              std::numeric_limits<std::uint64_t>::max() - block_offsets.back()) {
+        throw std::runtime_error("invalid AIMS seed metadata");
+      }
+      block_offsets.push_back(block_offsets.back() + item.estimated_posting_bytes);
+      posting_counts.push_back(item.collection_frequency);
       metadata.push_back(item);
     }
-
-    const auto posting_list_count = read_le<std::uint64_t>(bytes, offset);
-    if (posting_list_count != dictionary_count) {
-      throw std::runtime_error("AIMS posting list count mismatch");
+    if (metadata_offset != metadata_span.size()) {
+      throw std::runtime_error("unexpected trailing AIMS seed metadata");
     }
+    offset += static_cast<std::size_t>(metadata_bytes);
 
-    if (copy_posting_blocks) {
-      std::vector<std::vector<std::uint8_t>> encoded_blocks;
-      std::vector<std::uint64_t> posting_counts;
-      encoded_blocks.reserve(static_cast<std::size_t>(posting_list_count));
-      posting_counts.reserve(static_cast<std::size_t>(posting_list_count));
-      for (std::uint64_t i = 0; i < posting_list_count; ++i) {
-        const auto posting_count = read_le<std::uint64_t>(bytes, offset);
-        const auto encoded_size = read_le<std::uint64_t>(bytes, offset);
-        if (encoded_size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
-            offset > bytes.size() ||
-            static_cast<std::size_t>(encoded_size) > bytes.size() - offset) {
-          throw std::runtime_error("AIMS encoded posting block is too large or truncated");
-        }
-        std::vector<std::uint8_t> block(
-            bytes.begin() + static_cast<std::ptrdiff_t>(offset),
-            bytes.begin() + static_cast<std::ptrdiff_t>(offset + encoded_size));
-        offset += static_cast<std::size_t>(encoded_size);
-        posting_counts.push_back(posting_count);
-        encoded_blocks.push_back(std::move(block));
-      }
-      layer.dictionary.build(std::move(keys), std::move(metadata));
-      layer.postings.build_encoded(std::move(encoded_blocks), std::move(posting_counts));
-    } else {
-      std::vector<std::shared_ptr<const void>> owners;
-      std::vector<const std::uint8_t*> block_data;
-      std::vector<std::uint64_t> encoded_sizes;
-      std::vector<std::uint64_t> posting_counts;
-      owners.reserve(static_cast<std::size_t>(posting_list_count));
-      block_data.reserve(static_cast<std::size_t>(posting_list_count));
-      encoded_sizes.reserve(static_cast<std::size_t>(posting_list_count));
-      posting_counts.reserve(static_cast<std::size_t>(posting_list_count));
-      for (std::uint64_t i = 0; i < posting_list_count; ++i) {
-        const auto posting_count = read_le<std::uint64_t>(bytes, offset);
-        const auto encoded_size = read_le<std::uint64_t>(bytes, offset);
-        if (encoded_size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
-            offset > bytes.size() ||
-            static_cast<std::size_t>(encoded_size) > bytes.size() - offset) {
-          throw std::runtime_error("AIMS encoded posting block is too large or truncated");
-        }
-        owners.push_back(block_owner);
-        block_data.push_back(bytes.data() + offset);
-        encoded_sizes.push_back(encoded_size);
-        posting_counts.push_back(posting_count);
-        offset += static_cast<std::size_t>(encoded_size);
-      }
-      layer.dictionary.build(std::move(keys), std::move(metadata));
-      layer.postings.build_encoded_refs(std::move(owners), std::move(block_data),
-                                        std::move(encoded_sizes), std::move(posting_counts));
+    if (layer_index == 0 && header.posting_directory_offset != offset) {
+      throw std::runtime_error("unexpected AIMS posting directory offset");
     }
+    const auto region_bytes = read_le<std::uint64_t>(bytes, offset);
+    if (region_bytes > bytes.size() - offset || region_bytes != block_offsets.back()) {
+      throw std::runtime_error("AIMS posting region size mismatch");
+    }
+    pending_keys.push_back(std::move(keys));
+    pending_metadata.push_back(std::move(metadata));
+    layer.postings.build_contiguous_ref(block_owner, bytes.data() + offset,
+                                        std::move(block_offsets), std::move(posting_counts));
+    offset += static_cast<std::size_t>(region_bytes);
     layer.postings.set_cache_limit(decoded_block_cache_size);
     index.layers.push_back(std::move(layer));
   }
   if (offset != footer_offset) {
     throw std::runtime_error("unexpected trailing payload before AIMS checksum footer");
+  }
+
+  const auto build_dictionary = [&](std::size_t i) {
+    index.layers[i].dictionary.build(std::move(pending_keys[i]), std::move(pending_metadata[i]));
+  };
+  if (index.layers.size() == 1) {
+    build_dictionary(0);
+  } else {
+    std::vector<std::future<void>> builds;
+    builds.reserve(index.layers.size());
+    for (std::size_t i = 0; i < index.layers.size(); ++i) {
+      builds.push_back(std::async(std::launch::async, build_dictionary, i));
+    }
+    for (auto& build : builds) {
+      build.get();
+    }
   }
   return index;
 }
@@ -364,19 +526,18 @@ std::uint64_t checksum_file(const std::filesystem::path& path) {
   if (!in) {
     throw std::runtime_error("failed to reopen temporary AIMS index for checksum");
   }
-  std::uint64_t checksum = checksum_seed;
-  std::array<char, 1U << 20U> buffer{};
+  Xxh64 hasher(checksum_seed);
+  std::vector<char> buffer(1U << 22U);
   while (in) {
     in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
     const auto count = in.gcount();
-    for (std::streamsize i = 0; i < count; ++i) {
-      checksum_append(checksum, static_cast<std::uint8_t>(buffer[static_cast<std::size_t>(i)]));
-    }
+    hasher.update(std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(buffer.data()), static_cast<std::size_t>(count)));
   }
   if (!in.eof()) {
     throw std::runtime_error("failed while checksumming temporary AIMS index");
   }
-  return checksum;
+  return hasher.finish();
 }
 
 void write_index_streaming(const std::filesystem::path& path,
@@ -427,34 +588,61 @@ void write_index_streaming(const std::filesystem::path& path,
 
   header.dictionary_directory_offset = output_offset(out);
   bool posting_offset_set = false;
+  std::vector<std::uint8_t> metadata_stream;
   for (const auto& layer : layers) {
-    write_le<std::uint16_t>(out, layer.k);
-    write_le<std::uint16_t>(out, 0);
-    write_le<std::uint64_t>(out, layer.document_count);
-    write_le<std::uint64_t>(out, layer.dictionary.size());
     const auto keys = layer.dictionary.keys();
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-      const auto& key = keys[i];
-      const auto& metadata = layer.dictionary.metadata(static_cast<SeedId>(i));
-      write_le<std::uint64_t>(out, key.value);
-      write_le<std::uint8_t>(out, static_cast<std::uint8_t>(key.family));
-      write_le<std::uint16_t>(out, key.k);
-      write_le<std::uint64_t>(out, metadata.document_frequency);
-      write_le<std::uint64_t>(out, metadata.collection_frequency);
-      write_le<std::uint64_t>(out, metadata.estimated_posting_bytes);
-      write_le<std::uint8_t>(out, static_cast<std::uint8_t>(metadata.frequency_class));
+    const auto family = keys.empty() ? SeedFamily::Kmer : keys.front().family;
+    write_le<std::uint16_t>(out, layer.k);
+    write_le<std::uint8_t>(out, static_cast<std::uint8_t>(family));
+    write_le<std::uint8_t>(out, 0);
+    write_le<std::uint64_t>(out, layer.document_count);
+    write_le<std::uint64_t>(out, keys.size());
+
+    // Keys: the layer header carries family and k, so only the 64-bit value is stored.
+    std::vector<std::uint8_t> key_bytes;
+    key_bytes.reserve(keys.size() * sizeof(std::uint64_t));
+    for (const auto& key : keys) {
+      if (key.family != family || key.k != layer.k) {
+        throw std::runtime_error("AIMS layer contains seeds from another family or k");
+      }
+      for (unsigned b = 0; b < 8U; ++b) {
+        key_bytes.push_back(static_cast<std::uint8_t>(key.value >> (8U * b)));
+      }
     }
+    write_bytes(out, key_bytes);
+
+    metadata_stream.clear();
+    std::uint64_t region_bytes = 0;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+      const auto& metadata = layer.dictionary.metadata(static_cast<SeedId>(i));
+      const auto block = layer.postings.encoded_block(static_cast<SeedId>(i));
+      if (layer.postings.posting_count(static_cast<SeedId>(i)) !=
+          metadata.collection_frequency) {
+        throw std::runtime_error("posting count does not match seed collection frequency");
+      }
+      append_varint(metadata_stream, metadata.document_frequency);
+      append_varint(metadata_stream, metadata.collection_frequency);
+      metadata_stream.push_back(static_cast<std::uint8_t>(metadata.frequency_class));
+      append_varint(metadata_stream, block.size());
+      region_bytes += block.size();
+    }
+    write_le<std::uint64_t>(out, metadata_stream.size());
+    write_bytes(out, metadata_stream);
 
     if (!posting_offset_set) {
       header.posting_directory_offset = output_offset(out);
       posting_offset_set = true;
     }
-    write_le<std::uint64_t>(out, layer.postings.size());
-    for (SeedId i = 0; i < layer.postings.size(); ++i) {
-      const auto block = layer.postings.encoded_block(i);
-      write_le<std::uint64_t>(out, layer.postings.posting_count(i));
-      write_le<std::uint64_t>(out, block.size());
-      write_bytes(out, block);
+    write_le<std::uint64_t>(out, region_bytes);
+    // Blocks are contiguous in id order in every PostingStore backing.
+    const auto region = layer.postings.encoded_region();
+    const auto block_offsets = layer.postings.block_offsets();
+    if (region.size() == region_bytes && block_offsets.size() == keys.size() + 1U) {
+      write_bytes(out, region);
+    } else {
+      for (std::size_t i = 0; i < keys.size(); ++i) {
+        write_bytes(out, layer.postings.encoded_block(static_cast<SeedId>(i)));
+      }
     }
   }
 
@@ -532,17 +720,21 @@ void write_kmer_exact_index(const std::filesystem::path& path,
                         index.build_command, index.sequences, index.layers);
 }
 
-build::KmerExactIndex read_kmer_exact_index(const std::filesystem::path& path) {
-  const auto bytes = read_file(path);
-  return parse_kmer_exact_index(bytes, {}, true, 0);
+build::KmerExactIndex read_kmer_exact_index(const std::filesystem::path& path,
+                                            ChecksumPolicy checksum_policy) {
+  // Posting blocks reference the shared file buffer directly; nothing is copied per block.
+  auto bytes = read_file(path);
+  const std::span<const std::uint8_t> view(*bytes);
+  return parse_kmer_exact_index(view, std::move(bytes), 0, checksum_policy);
 }
 
 build::KmerExactIndex read_kmer_exact_index_mmap(const std::filesystem::path& path,
-                                                 std::uint64_t decoded_block_cache_size) {
+                                                 std::uint64_t decoded_block_cache_size,
+                                                 ChecksumPolicy checksum_policy) {
   auto mapped = std::make_shared<io::MappedFile>(path);
   std::shared_ptr<const void> owner = mapped;
-  return parse_kmer_exact_index(mapped->bytes(), std::move(owner), false,
-                                decoded_block_cache_size);
+  return parse_kmer_exact_index(mapped->bytes(), std::move(owner), decoded_block_cache_size,
+                                checksum_policy);
 }
 
 } // namespace aims::serialization

@@ -74,7 +74,7 @@ bool has_flag(int argc, char** argv, const std::string& name) {
 
 void print_help(std::ostream& out) {
   out << "Usage: aims_query --index index.aims --query queries.fa [--topk 10] [--emit jsonl|tsv] [--out results.jsonl]\n"
-      << "       [--mmap] [--posting-cache-blocks N] [--posting-cache-bytes N]\n"
+      << "       [--mmap] [--skip-checksum] [--posting-cache-blocks N] [--posting-cache-bytes N]\n"
       << "       [--threads N] [--query-chunk-size N]\n"
       << "       [--max-seeds N] [--max-postings N] [--max-candidates N]\n"
       << "       [--hot-seed-threshold N] [--hot-seed-class hot|very-hot] [--hot-mode skip|doc-only]\n"
@@ -108,6 +108,9 @@ int main(int argc, char** argv) {
     const auto hot_seed_mode = parse_hot_seed_mode(arg_or(argc, argv, "--hot-mode", "skip"));
     const auto out_path = arg_or(argc, argv, "--out", "");
     const auto use_mmap = has_flag(argc, argv, "--mmap");
+    const auto checksum_policy = has_flag(argc, argv, "--skip-checksum")
+                                     ? aims::serialization::ChecksumPolicy::Skip
+                                     : aims::serialization::ChecksumPolicy::Verify;
     const auto posting_cache_blocks =
         std::stoull(arg_or(argc, argv, "--posting-cache-blocks", "0"));
     const auto posting_cache_bytes =
@@ -122,9 +125,10 @@ int main(int argc, char** argv) {
     const auto query_chunk_size = static_cast<std::size_t>(query_chunk_size_value);
 
     const auto index = use_mmap
-                           ? aims::serialization::read_kmer_exact_index_mmap(index_path,
-                                                                             posting_cache_blocks)
-                           : aims::serialization::read_kmer_exact_index(index_path);
+                           ? aims::serialization::read_kmer_exact_index_mmap(
+                                 index_path, posting_cache_blocks, checksum_policy)
+                           : aims::serialization::read_kmer_exact_index(index_path,
+                                                                        checksum_policy);
     if (posting_cache_blocks != 0 || posting_cache_bytes != 0) {
       for (const auto& layer : index.layers) {
         layer.postings.set_cache_limit(posting_cache_blocks);

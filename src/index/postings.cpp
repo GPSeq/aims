@@ -1,6 +1,5 @@
 #include "aims/index/postings.hpp"
 
-#include <aims/codecs/posting_block_codec.hpp>
 
 #include <algorithm>
 #include <cassert>
@@ -11,22 +10,12 @@ namespace aims::index {
 
 PostingStore::PostingStore(const PostingStore& other) {
   std::lock_guard<std::mutex> lock(*other.cache_mutex_);
-  encoded_blocks_ = other.encoded_blocks_;
+  owner_ = other.owner_;
+  data_ = other.data_;
+  offsets_ = other.offsets_;
   posting_counts_ = other.posting_counts_;
   max_cached_blocks_ = other.max_cached_blocks_;
   max_cached_bytes_ = other.max_cached_bytes_;
-
-  block_refs_.reserve(other.block_refs_.size());
-  const bool owns_all_blocks = other.encoded_blocks_.size() == other.block_refs_.size();
-  for (std::size_t i = 0; i < other.block_refs_.size(); ++i) {
-    const auto& source = other.block_refs_[i];
-    block_refs_.push_back(EncodedBlockRef{
-        .owner = owns_all_blocks ? std::shared_ptr<const void>{} : source.owner,
-        .data = owns_all_blocks ? encoded_blocks_[i].data() : source.data,
-        .encoded_size = source.encoded_size,
-        .posting_count = source.posting_count,
-    });
-  }
 }
 
 PostingStore& PostingStore::operator=(const PostingStore& other) {
@@ -59,29 +48,19 @@ std::span<const Posting> PostingView::span() const noexcept {
 
 void PostingStore::build(std::vector<std::vector<Posting>> postings_by_seed) {
   codecs::PostingBlockCodec codec;
-  encoded_blocks_.clear();
-  posting_counts_.clear();
-  block_refs_.clear();
-  cache_lru_.clear();
-  cache_index_.clear();
-  decoding_ids_.clear();
-  active_cache_readers_.clear();
-  cached_bytes_ = 0;
-  encoded_blocks_.reserve(postings_by_seed.size());
-  posting_counts_.reserve(postings_by_seed.size());
+  std::vector<std::uint8_t> blob;
+  std::vector<std::uint64_t> offsets;
+  std::vector<std::uint64_t> counts;
+  offsets.reserve(postings_by_seed.size() + 1U);
+  counts.reserve(postings_by_seed.size());
+  offsets.push_back(0);
   for (auto& postings : postings_by_seed) {
     std::sort(postings.begin(), postings.end());
-    posting_counts_.push_back(postings.size());
-    encoded_blocks_.push_back(codec.encode(postings));
+    codec.encode_append(postings, blob);
+    offsets.push_back(blob.size());
+    counts.push_back(postings.size());
   }
-  block_refs_.reserve(encoded_blocks_.size());
-  for (std::size_t i = 0; i < encoded_blocks_.size(); ++i) {
-    block_refs_.push_back(EncodedBlockRef{
-        .data = encoded_blocks_[i].data(),
-        .encoded_size = encoded_blocks_[i].size(),
-        .posting_count = posting_counts_[i],
-    });
-  }
+  build_contiguous(std::move(blob), std::move(offsets), std::move(counts));
 }
 
 void PostingStore::build_encoded(std::vector<std::vector<std::uint8_t>> encoded_blocks,
@@ -89,49 +68,82 @@ void PostingStore::build_encoded(std::vector<std::vector<std::uint8_t>> encoded_
   if (encoded_blocks.size() != posting_counts.size()) {
     throw std::invalid_argument("encoded posting blocks and counts must have equal length");
   }
-  encoded_blocks_ = std::move(encoded_blocks);
-  posting_counts_ = std::move(posting_counts);
-  block_refs_.clear();
-  cache_lru_.clear();
-  cache_index_.clear();
-  decoding_ids_.clear();
-  active_cache_readers_.clear();
-  cached_bytes_ = 0;
-  block_refs_.reserve(encoded_blocks_.size());
-  for (std::size_t i = 0; i < encoded_blocks_.size(); ++i) {
-    block_refs_.push_back(EncodedBlockRef{
-        .data = encoded_blocks_[i].data(),
-        .encoded_size = encoded_blocks_[i].size(),
-        .posting_count = posting_counts_[i],
-    });
+  std::size_t total = 0;
+  for (const auto& block : encoded_blocks) {
+    total += block.size();
   }
+  std::vector<std::uint8_t> blob;
+  blob.reserve(total);
+  std::vector<std::uint64_t> offsets;
+  offsets.reserve(encoded_blocks.size() + 1U);
+  offsets.push_back(0);
+  for (auto& block : encoded_blocks) {
+    blob.insert(blob.end(), block.begin(), block.end());
+    offsets.push_back(blob.size());
+    std::vector<std::uint8_t>().swap(block);
+  }
+  build_contiguous(std::move(blob), std::move(offsets), std::move(posting_counts));
 }
 
-void PostingStore::build_encoded_refs(std::vector<std::shared_ptr<const void>> owners,
-                                      std::vector<const std::uint8_t*> block_data,
-                                      std::vector<std::uint64_t> encoded_sizes,
-                                      std::vector<std::uint64_t> posting_counts) {
-  if (owners.size() != block_data.size() || block_data.size() != encoded_sizes.size() ||
-      encoded_sizes.size() != posting_counts.size()) {
-    throw std::invalid_argument("encoded posting references must have equal length");
+void PostingStore::build_contiguous(std::vector<std::uint8_t> blob,
+                                    std::vector<std::uint64_t> offsets,
+                                    std::vector<std::uint64_t> posting_counts) {
+  auto owned = std::make_shared<const std::vector<std::uint8_t>>(std::move(blob));
+  const auto* data = owned->data();
+  const auto size = owned->size();
+  if (offsets.empty() || offsets.back() != size) {
+    throw std::invalid_argument("posting block offsets must end at the region size");
   }
-  encoded_blocks_.clear();
+  adopt_region(std::move(owned), data, std::move(offsets), std::move(posting_counts));
+}
+
+void PostingStore::build_contiguous_ref(std::shared_ptr<const void> owner,
+                                        const std::uint8_t* data,
+                                        std::vector<std::uint64_t> offsets,
+                                        std::vector<std::uint64_t> posting_counts) {
+  adopt_region(std::move(owner), data, std::move(offsets), std::move(posting_counts));
+}
+
+void PostingStore::adopt_region(std::shared_ptr<const void> owner,
+                                const std::uint8_t* data,
+                                std::vector<std::uint64_t> offsets,
+                                std::vector<std::uint64_t> posting_counts) {
+  if (offsets.size() != posting_counts.size() + 1U || offsets.front() != 0) {
+    throw std::invalid_argument("posting block offsets and counts are inconsistent");
+  }
+  for (std::size_t i = 1; i < offsets.size(); ++i) {
+    if (offsets[i] < offsets[i - 1U]) {
+      throw std::invalid_argument("posting block offsets must be non-decreasing");
+    }
+  }
+  if (data == nullptr && offsets.back() != 0) {
+    throw std::invalid_argument("posting block region is null");
+  }
+  // Building is not concurrent with reads; recreate sync primitives for moved-from stores.
+  if (!cache_mutex_) {
+    cache_mutex_ = std::make_shared<std::mutex>();
+    cache_cv_ = std::make_shared<std::condition_variable>();
+  }
+  owner_ = std::move(owner);
+  data_ = data;
+  offsets_ = std::move(offsets);
   posting_counts_ = std::move(posting_counts);
-  block_refs_.clear();
+  reset_cache_state();
+}
+
+void PostingStore::reset_cache_state() {
   cache_lru_.clear();
   cache_index_.clear();
   decoding_ids_.clear();
   active_cache_readers_.clear();
   cached_bytes_ = 0;
-  block_refs_.reserve(block_data.size());
-  for (std::size_t i = 0; i < block_data.size(); ++i) {
-    block_refs_.push_back(EncodedBlockRef{
-        .owner = std::move(owners[i]),
-        .data = block_data[i],
-        .encoded_size = encoded_sizes[i],
-        .posting_count = posting_counts_[i],
-    });
+}
+
+std::size_t PostingStore::checked_index(SeedId id) const {
+  if (id >= posting_counts_.size()) {
+    throw std::out_of_range("posting block id out of range");
   }
+  return static_cast<std::size_t>(id);
 }
 
 void PostingStore::set_cache_limit(std::uint64_t max_decoded_blocks) const {
@@ -154,64 +166,34 @@ void PostingStore::clear_cache() const {
 }
 
 PostingView PostingStore::fetch(SeedId id) const {
-  const auto index = static_cast<std::size_t>(id);
-  assert(index < block_refs_.size());
+  const auto index = checked_index(id);
   bool decoded_here = false;
   auto decoded = cache_get_or_decode(id, decoded_here);
-  return PostingView{std::move(decoded), block_refs_.at(index).encoded_size};
+  return PostingView{std::move(decoded), offsets_[index + 1U] - offsets_[index]};
 }
 
 PostingView PostingStore::fetch_doc_only(SeedId id) const {
   return fetch(id);
 }
 
-PostingStore::ReadStats PostingStore::visit_postings(
-    SeedId id,
-    const std::function<void(const Posting&)>& visitor) const {
-  const auto index = static_cast<std::size_t>(id);
-  assert(index < block_refs_.size());
-  if (cache_enabled()) {
-    bool decoded_here = false;
-    auto decoded = cache_get_or_decode(id, decoded_here, true);
-    try {
-      for (const auto& posting : *decoded) {
-        visitor(posting);
-      }
-    } catch (...) {
-      release_cache_reader(id);
-      throw;
-    }
-    release_cache_reader(id);
-    return ReadStats{
-        .postings_decoded = decoded_here ? block_refs_.at(index).posting_count : 0,
-        .encoded_bytes_read = decoded_here ? block_refs_.at(index).encoded_size : 0,
-    };
-  } else {
-    codecs::PostingBlockCodec codec;
-    codec.visit(block_bytes(index), block_refs_.at(index).posting_count, visitor);
-  }
-  return ReadStats{
-      .postings_decoded = block_refs_.at(index).posting_count,
-      .encoded_bytes_read = block_refs_.at(index).encoded_size,
-  };
-}
-
 std::uint64_t PostingStore::size() const noexcept {
-  return block_refs_.size();
+  return posting_counts_.size();
 }
 
 std::span<const std::uint8_t> PostingStore::encoded_block(SeedId id) const {
-  const auto index = static_cast<std::size_t>(id);
-  const auto& block = block_refs_.at(index);
-  return std::span<const std::uint8_t>(block.data, static_cast<std::size_t>(block.encoded_size));
+  return block_bytes(checked_index(id));
+}
+
+std::span<const std::uint8_t> PostingStore::encoded_region() const noexcept {
+  return std::span<const std::uint8_t>(data_, static_cast<std::size_t>(offsets_.back()));
+}
+
+std::span<const std::uint64_t> PostingStore::block_offsets() const noexcept {
+  return offsets_;
 }
 
 std::uint64_t PostingStore::posting_count(SeedId id) const {
-  return block_refs_.at(static_cast<std::size_t>(id)).posting_count;
-}
-
-std::span<const std::vector<std::uint8_t>> PostingStore::encoded_blocks() const noexcept {
-  return encoded_blocks_;
+  return posting_counts_[checked_index(id)];
 }
 
 std::span<const std::uint64_t> PostingStore::posting_counts() const noexcept {
@@ -219,14 +201,14 @@ std::span<const std::uint64_t> PostingStore::posting_counts() const noexcept {
 }
 
 std::span<const std::uint8_t> PostingStore::block_bytes(std::size_t index) const noexcept {
-  const auto& block = block_refs_[index];
-  return std::span<const std::uint8_t>(block.data, static_cast<std::size_t>(block.encoded_size));
+  return std::span<const std::uint8_t>(
+      data_ + offsets_[index], static_cast<std::size_t>(offsets_[index + 1U] - offsets_[index]));
 }
 
 std::shared_ptr<const std::vector<Posting>> PostingStore::decode_block(std::size_t index) const {
   codecs::PostingBlockCodec codec;
   return std::make_shared<const std::vector<Posting>>(
-      codec.decode(block_bytes(index), block_refs_.at(index).posting_count));
+      codec.decode(block_bytes(index), posting_counts_[index]));
 }
 
 void PostingStore::cache_put_locked(

@@ -61,14 +61,29 @@ constexpr EncodedSeed invalid_seed = std::numeric_limits<EncodedSeed>::max();
 
 } // namespace aims
 
+namespace aims {
+
+// Full-avalanche 64-bit finalizer (MurmurHash3 fmix64). Canonical k-mer values are highly
+// structured, and libstdc++ hashes integers with the identity function, so open-addressing
+// tables keyed directly by k-mers cluster badly without an explicit mixer.
+[[nodiscard]] constexpr std::uint64_t mix64(std::uint64_t value) noexcept {
+  value ^= value >> 33U;
+  value *= 0xff51afd7ed558ccdULL;
+  value ^= value >> 33U;
+  value *= 0xc4ceb9fe1a85ec53ULL;
+  value ^= value >> 33U;
+  return value;
+}
+
+} // namespace aims
+
 template <>
 struct std::hash<aims::SeedKey> {
   [[nodiscard]] std::size_t operator()(const aims::SeedKey& key) const noexcept {
-    std::size_t value = std::hash<aims::EncodedSeed>{}(key.value);
-    value ^= std::hash<std::uint8_t>{}(static_cast<std::uint8_t>(key.family)) +
-             0x9e3779b97f4a7c15ULL + (value << 6U) + (value >> 2U);
-    value ^= std::hash<std::uint16_t>{}(key.k) +
-             0x9e3779b97f4a7c15ULL + (value << 6U) + (value >> 2U);
-    return value;
+    // family and k occupy otherwise-unused tweak bits before the value is mixed.
+    const auto tweak = (static_cast<std::uint64_t>(key.k) << 8U) |
+                       static_cast<std::uint64_t>(key.family);
+    return static_cast<std::size_t>(
+        aims::mix64(key.value ^ aims::mix64(tweak + 0x9e3779b97f4a7c15ULL)));
   }
 };

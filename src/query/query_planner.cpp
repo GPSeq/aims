@@ -17,7 +17,17 @@ QueryPlan QueryPlanner::plan(std::vector<SeedOccurrence> generated,
     plan.k = generated.front().key.k;
   }
 
-  for (auto& occurrence : generated) {
+  // Query k-mers hit effectively random slots of a large table; prefetching a fixed distance
+  // ahead overlaps those DRAM misses instead of paying them one at a time.
+  constexpr std::size_t prefetch_distance = 16;
+  for (std::size_t i = 0; i < std::min(prefetch_distance, generated.size()); ++i) {
+    dictionary.prefetch(generated[i].key);
+  }
+  for (std::size_t occurrence_index = 0; occurrence_index < generated.size(); ++occurrence_index) {
+    if (occurrence_index + prefetch_distance < generated.size()) {
+      dictionary.prefetch(generated[occurrence_index + prefetch_distance].key);
+    }
+    auto& occurrence = generated[occurrence_index];
     PlannedSeed planned;
     planned.occurrence = occurrence;
     const auto seed_id = dictionary.id(occurrence.key);

@@ -17,47 +17,16 @@ KmerGenerator::generate(SequenceView sequence, const SeedGenerationParams& param
     return out;
   }
   out.reserve(sequence.bases.size() >= params.k ? sequence.bases.size() - params.k + 1U : 0U);
-
-  const auto shift = static_cast<unsigned>(2U * (params.k - 1U));
-  const EncodedSeed mask =
-      params.k == 32 ? std::numeric_limits<EncodedSeed>::max()
-                     : ((EncodedSeed{1} << static_cast<unsigned>(2U * params.k)) - 1U);
-
-  EncodedSeed forward = 0;
-  EncodedSeed reverse = 0;
-  std::size_t valid_bases = 0;
-
-  // Scan every base so ambiguous characters split seed extraction. Forward and reverse-complement
-  // encodings are maintained as rolling values instead of re-encoding each overlapping window.
-  for (std::size_t i = 0; i < sequence.bases.size(); ++i) {
-    const auto bits = encode_base(sequence.bases[i]);
-    if (!bits.has_value()) {
-      forward = 0;
-      reverse = 0;
-      valid_bases = 0;
-      continue;
-    }
-
-    forward = ((forward << 2U) | static_cast<EncodedSeed>(*bits)) & mask;
-    reverse = (reverse >> 2U) |
-              (static_cast<EncodedSeed>(complement_bits(*bits)) << shift);
-    ++valid_bases;
-    if (valid_bases < params.k) {
-      continue;
-    }
-
-    const auto canonical =
-        params.canonical && reverse < forward
-            ? CanonicalSeed{.value = reverse, .strand = Strand::Reverse}
-            : CanonicalSeed{.value = forward, .strand = Strand::Forward};
-    out.push_back(SeedOccurrence{
-        .key = SeedKey{.value = canonical.value, .family = params.family, .k = params.k},
-        .document_id = sequence.document_id,
-        .sequence_id = sequence.sequence_id,
-        .position = static_cast<Position>(i + 1U - params.k),
-        .strand = canonical.strand,
-    });
-  }
+  visit_kmers(sequence.bases, params.k, params.canonical,
+              [&](EncodedSeed value, Position position, Strand strand) {
+                out.push_back(SeedOccurrence{
+                    .key = SeedKey{.value = value, .family = params.family, .k = params.k},
+                    .document_id = sequence.document_id,
+                    .sequence_id = sequence.sequence_id,
+                    .position = position,
+                    .strand = strand,
+                });
+              });
   // Return all exact seed occurrences for this sequence.
   return out;
 }

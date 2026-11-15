@@ -77,7 +77,7 @@ bool has_flag(int argc, char** argv, const std::string& name) {
 
 void print_help(std::ostream& out) {
   out << "Usage: aims_bench --ref refs.fa --query queries.fa --k 15,19 [--topk 10] [--truth truth.tsv]\n"
-      << "       [--mmap] [--posting-cache-blocks N] [--posting-cache-bytes N]\n"
+      << "       [--mmap] [--skip-checksum] [--posting-cache-blocks N] [--posting-cache-bytes N]\n"
       << "       [--cache-mode disabled|cold|warm]\n"
       << "       [--threads N]\n"
       << "       [--repeats N] [--query-metrics-out metrics.jsonl]\n"
@@ -206,6 +206,22 @@ read_truth_tsv(const std::filesystem::path& path) {
   return truth;
 }
 
+// Tie-aware hit: an expected document's tie-aware rank (see QueryMetrics::probe_tie_ranks) is
+// within topn, so equally scored candidates ordered only by identifier do not count as misses.
+bool has_tie_aware_truth_hit(const aims::instrumentation::QueryMetrics& metrics,
+                             const std::set<aims::DocumentId>& expected,
+                             std::uint32_t topn) {
+  if (expected.empty()) {
+    return metrics.topk_results.empty();
+  }
+  for (const auto rank : metrics.probe_tie_ranks) {
+    if (rank != 0 && rank <= topn) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool has_truth_hit(const aims::instrumentation::QueryMetrics& metrics,
                    const std::set<aims::DocumentId>& expected,
                    std::uint32_t topn) {
@@ -290,6 +306,9 @@ int main(int argc, char** argv) {
     const auto hot_seed_class_arg = arg_or(argc, argv, "--hot-seed-class", "");
     const auto hot_seed_mode = parse_hot_seed_mode(arg_or(argc, argv, "--hot-mode", "skip"));
     const auto use_mmap = has_flag(argc, argv, "--mmap");
+    const auto checksum_policy = has_flag(argc, argv, "--skip-checksum")
+                                     ? aims::serialization::ChecksumPolicy::Skip
+                                     : aims::serialization::ChecksumPolicy::Verify;
     const auto posting_cache_blocks =
         std::stoull(arg_or(argc, argv, "--posting-cache-blocks", "0"));
     const auto posting_cache_bytes =
@@ -336,8 +355,9 @@ int main(int argc, char** argv) {
         use_mmap ? aims::serialization::read_kmer_exact_index_mmap(temp_index_path,
                                                                    cache_mode == "disabled"
                                                                        ? 0
-                                                                       : posting_cache_blocks)
-                 : aims::serialization::read_kmer_exact_index(temp_index_path);
+                                                                       : posting_cache_blocks,
+                                                                   checksum_policy)
+                 : aims::serialization::read_kmer_exact_index(temp_index_path, checksum_policy);
     const auto load_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - load_start);
     const auto load_cpu_elapsed = process_cpu_ms() - load_cpu_start;
@@ -374,6 +394,9 @@ int main(int argc, char** argv) {
     std::uint64_t top1_hits = 0;
     std::uint64_t top5_hits = 0;
     std::uint64_t top10_hits = 0;
+    std::uint64_t tie_top1_hits = 0;
+    std::uint64_t tie_top5_hits = 0;
+    std::uint64_t tie_top10_hits = 0;
     latencies.reserve(queries.size());
 
     const auto search_options = aims::query::KmerSearchOptions{
@@ -406,8 +429,16 @@ int main(int argc, char** argv) {
             layer.postings.clear_cache();
           }
         }
+        auto query_options = search_options;
+        std::vector<aims::DocumentId> probe_documents;
+        if (repeat == 0) {
+          if (const auto truth_it = truth.find(query.name); truth_it != truth.end()) {
+            probe_documents.assign(truth_it->second.begin(), truth_it->second.end());
+            query_options.probe_documents = probe_documents;
+          }
+        }
         const auto metrics =
-            aims::query::search_kmer_exact(loaded_index, query, search_options);
+            aims::query::search_kmer_exact(loaded_index, query, query_options);
         if (query_metrics_file) {
           aims::instrumentation::write_query_metrics_jsonl(query_metrics_file, metrics);
         }
@@ -430,6 +461,9 @@ int main(int argc, char** argv) {
             top1_hits += has_truth_hit(metrics, truth_it->second, 1) ? 1U : 0U;
             top5_hits += has_truth_hit(metrics, truth_it->second, 5) ? 1U : 0U;
             top10_hits += has_truth_hit(metrics, truth_it->second, 10) ? 1U : 0U;
+            tie_top1_hits += has_tie_aware_truth_hit(metrics, truth_it->second, 1) ? 1U : 0U;
+            tie_top5_hits += has_tie_aware_truth_hit(metrics, truth_it->second, 5) ? 1U : 0U;
+            tie_top10_hits += has_tie_aware_truth_hit(metrics, truth_it->second, 10) ? 1U : 0U;
           }
         }
       }
@@ -461,6 +495,9 @@ int main(int argc, char** argv) {
               << "\"cache_mode\":\"" << cache_mode << "\","
               << "\"early_stop_mode\":\"" << (budgeted_run ? "heuristic" : "off") << "\","
               << "\"loading_mode\":\"" << (use_mmap ? "mmap" : "copy") << "\","
+              << "\"checksum_policy\":\""
+              << (checksum_policy == aims::serialization::ChecksumPolicy::Skip ? "skip" : "verify")
+              << "\","
               << "\"repeats\":" << repeats << ","
               << "\"index\":{"
               << "\"seed_families\":[\"kmer\"],"
@@ -499,7 +536,10 @@ int main(int argc, char** argv) {
               << "\"truth_queries\":" << truth_queries << ","
               << "\"top1_recall\":" << recall(top1_hits) << ","
               << "\"top5_recall\":" << recall(top5_hits) << ","
-              << "\"top10_recall\":" << recall(top10_hits)
+              << "\"top10_recall\":" << recall(top10_hits) << ","
+              << "\"top1_tie_aware_recall\":" << recall(tie_top1_hits) << ","
+              << "\"top5_tie_aware_recall\":" << recall(tie_top5_hits) << ","
+              << "\"top10_tie_aware_recall\":" << recall(tie_top10_hits)
               << "}"
               << "}\n";
 

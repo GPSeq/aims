@@ -43,26 +43,25 @@ void SortedArrayDictionary::build(std::vector<SeedKey> keys, std::vector<SeedMet
   if (keys_.empty()) {
     return;
   }
-  if (keys_.size() > std::numeric_limits<std::size_t>::max() / 2U) {
-    throw std::length_error("dictionary is too large for the lookup table");
+  if (keys_.size() >= empty_slot_id) {
+    throw std::length_error("dictionary has too many keys for 32-bit lookup slots");
   }
+  // Load factor <= 0.5 keeps linear-probe sequences short with a well-mixed hash.
   const auto required_slots = keys_.size() * 2U;
   std::size_t slot_count = 1;
   while (slot_count < required_slots) {
-    if (slot_count > std::numeric_limits<std::size_t>::max() / 2U) {
-      throw std::length_error("dictionary lookup table size overflow");
-    }
     slot_count *= 2U;
   }
-  constexpr SeedId empty_slot = std::numeric_limits<SeedId>::max();
-  id_slots_.assign(slot_count, empty_slot);
+  id_slots_.assign(slot_count, IdSlot{.tag = 0, .id = empty_slot_id});
   id_slot_mask_ = slot_count - 1U;
   for (std::size_t i = 0; i < keys_.size(); ++i) {
-    auto slot = std::hash<SeedKey>{}(keys_[i]) & id_slot_mask_;
-    while (id_slots_[slot] != empty_slot) {
+    const auto hash = static_cast<std::uint64_t>(std::hash<SeedKey>{}(keys_[i]));
+    auto slot = static_cast<std::size_t>(hash) & id_slot_mask_;
+    while (id_slots_[slot].id != empty_slot_id) {
       slot = (slot + 1U) & id_slot_mask_;
     }
-    id_slots_[slot] = static_cast<SeedId>(i);
+    id_slots_[slot] = IdSlot{.tag = static_cast<std::uint32_t>(hash >> 32U),
+                             .id = static_cast<std::uint32_t>(i)};
   }
 }
 
@@ -74,16 +73,31 @@ std::optional<SeedId> SortedArrayDictionary::id(const SeedKey& key) const {
   if (id_slots_.empty()) {
     return std::nullopt;
   }
-  constexpr SeedId empty_slot = std::numeric_limits<SeedId>::max();
-  auto slot = std::hash<SeedKey>{}(key) & id_slot_mask_;
-  while (id_slots_[slot] != empty_slot) {
-    const auto id = id_slots_[slot];
-    if (keys_[static_cast<std::size_t>(id)] == key) {
-      return id;
+  const auto hash = static_cast<std::uint64_t>(std::hash<SeedKey>{}(key));
+  const auto tag = static_cast<std::uint32_t>(hash >> 32U);
+  auto slot = static_cast<std::size_t>(hash) & id_slot_mask_;
+  while (true) {
+    const auto entry = id_slots_[slot];
+    if (entry.id == empty_slot_id) {
+      return std::nullopt;
+    }
+    if (entry.tag == tag && keys_[entry.id] == key) {
+      return static_cast<SeedId>(entry.id);
     }
     slot = (slot + 1U) & id_slot_mask_;
   }
-  return std::nullopt;
+}
+
+void SortedArrayDictionary::prefetch(const SeedKey& key) const noexcept {
+  if (id_slots_.empty()) {
+    return;
+  }
+  const auto slot = std::hash<SeedKey>{}(key) & id_slot_mask_;
+#if defined(__GNUC__) || defined(__clang__)
+  __builtin_prefetch(&id_slots_[slot]);
+#else
+  static_cast<void>(slot);
+#endif
 }
 
 const SeedMetadata& SortedArrayDictionary::metadata(SeedId id) const {
