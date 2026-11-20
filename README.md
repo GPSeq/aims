@@ -1,6 +1,16 @@
 # AIMS (Adaptive Information-per-Memory-access Seed Index)
 
-[![CI](https://github.com/GPSeq/aims/actions/workflows/cmake-single-platform.yml/badge.svg)](https://github.com/GPSeq/aims/actions/workflows/cmake-single-platform.yml)  
+[![CMake tests](https://github.com/GPSeq/aims/actions/workflows/cmake-single-platform.yml/badge.svg?branch=main)](https://github.com/GPSeq/aims/actions/workflows/cmake-single-platform.yml)
+[![Sanitizers CI](https://github.com/GPSeq/aims/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/GPSeq/aims/actions/workflows/ci.yml)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
+![CMake](https://img.shields.io/badge/CMake-%E2%89%A53.24-064F8C?logo=cmake&logoColor=white)
+![OpenMP](https://img.shields.io/badge/OpenMP-optional-5C2D91)
+![Dependencies](https://img.shields.io/badge/dependencies-none-2E7D32)
+![Python](https://img.shields.io/badge/Python-3-3776AB?logo=python&logoColor=white)
+![Platform](https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black)
+[![Docs: Doxygen](https://github.com/GPSeq/aims/actions/workflows/docs.yml/badge.svg?branch=main)](https://gpseq.github.io/aims/)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
+
 AIMS is a C++20 research system for exact and adaptive biological sequence retrieval over large redundant DNA collections.
 
 The current implementation is a stage-matched exact retrieval baseline. It builds a multi-k canonical k-mer index, stores coordinate-aware positional postings, orders query seeds by estimated information per byte accessed, accumulates candidate sequences, and emits per-query instrumentation.
@@ -8,6 +18,16 @@ The current implementation is a stage-matched exact retrieval baseline. It build
 Candidate strand is query-relative: `forward` means the query seed and reference occurrence have
 the same orientation relative to their canonical k-mer, while `reverse` means their orientations
 differ. It is not the reference occurrence's canonical strand by itself.
+
+## Documentation
+
+API documentation is generated with Doxygen and published to [gpseq.github.io/aims](https://gpseq.github.io/aims/) on every push to `main`. To build it locally (Graphviz is optional and adds include/class graphs):
+
+```sh
+doxygen Doxyfile                      # writes docs/doxygen/html/index.html
+# or, via CMake when Doxygen is found:
+cmake --build build --target aims_doxygen
+```
 
 ## Current Stage
 
