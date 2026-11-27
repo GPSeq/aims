@@ -99,8 +99,17 @@ build-omp/aims_build --ref refs.fa --out index.aims --k 15,19,23,27,31 --threads
 | `--threads N` | no | OpenMP worker count used to sort k-mer buffers, default `1`; requires `AIMS_ENABLE_OPENMP=ON` for `N > 1`. |
 | `--memory-gb GB` | no | Size of the k-mer sort buffer in GiB, default `4`. Peak RSS is this plus a few hundred MB (input chunk and merge buffers). |
 | `--tmp-dir dir` | no | Directory for sorted runs and staging files, default: the output file's directory. Removed automatically when the build ends. |
+| `--quiet` | no | Suppress step logging and progress bars; only the final summary lines are printed. |
 
 `aims_build` uses a bounded-memory external sort: layers are built one at a time, occurrences that do not fit in `--memory-gb` are spilled to sorted runs (16 bytes per occurrence) and k-way merged straight into the index file. The output is byte-identical to the in-memory builder. The reference is read once per layer plus one metadata pass.
+
+Progress is logged to stderr step by step: reference checksum, sequence scan, then for each layer k-mer collection, each spilled run, merge + posting encoding and layer write, and finally the index checksum. On a terminal each stage shows a live progress bar with throughput and ETA; when stderr is redirected to a file, progress is written as plain lines at every 10% instead:
+
+```text
+[aims_build 00:05] [3/7] building layer k=16 (layer 1/5)
+    collecting k-mers  [##############................]  49%  1.52 Gbp / 3.10 Gbp  82.75 Mbp/s  ETA 00:19
+[aims_build 00:21]     buffer full: sorting and writing run 1 (536.87 M occurrences)
+```
 
 Genome-scale example (hg38, five layers). Put `--out` and `--tmp-dir` on a fast local filesystem (on WSL, the Linux disk rather than `/mnt/c`):
 

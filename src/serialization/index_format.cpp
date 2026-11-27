@@ -536,6 +536,9 @@ std::uint64_t checksum_file(const std::filesystem::path& path, const ByteProgres
   std::vector<char> buffer(1U << 22U);
   std::uint64_t done = 0;
   std::uint64_t next_report = progress_interval_bytes;
+  if (progress) {
+    progress(0, total);
+  }
   while (in) {
     in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
     const auto count = in.gcount();
