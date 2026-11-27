@@ -51,6 +51,15 @@ using FastaRecordChunkVisitor = std::function<void(std::span<const FastaRecord>)
 void read_sequence_chunks(const std::filesystem::path& path,
                           std::size_t max_records_per_chunk,
                           const FastaRecordChunkVisitor& visitor);
+/**
+ * Like read_sequence_chunks, but a chunk is also flushed once its records hold at least
+ * max_bases_per_chunk bases, which bounds memory for genome-scale inputs. A single record
+ * larger than the limit is still delivered whole.
+ */
+void read_sequence_chunks(const std::filesystem::path& path,
+                          std::size_t max_records_per_chunk,
+                          std::size_t max_bases_per_chunk,
+                          const FastaRecordChunkVisitor& visitor);
 void write_fasta(const std::filesystem::path& path, std::span<const FastaRecord> records);
 
 } // namespace aims::io

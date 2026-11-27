@@ -521,23 +521,99 @@ private:
   bool committed_{false};
 };
 
-std::uint64_t checksum_file(const std::filesystem::path& path) {
+// Reports (bytes done, bytes total) every progress_interval_bytes and once at the end.
+using ByteProgress = std::function<void(std::uint64_t, std::uint64_t)>;
+constexpr std::uint64_t progress_interval_bytes = std::uint64_t{256} << 20U;
+
+std::uint64_t checksum_file(const std::filesystem::path& path, const ByteProgress& progress = {}) {
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     throw std::runtime_error("failed to reopen temporary AIMS index for checksum");
   }
+  std::error_code size_error;
+  const auto total = static_cast<std::uint64_t>(std::filesystem::file_size(path, size_error));
   Xxh64 hasher(checksum_seed);
   std::vector<char> buffer(1U << 22U);
+  std::uint64_t done = 0;
+  std::uint64_t next_report = progress_interval_bytes;
   while (in) {
     in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
     const auto count = in.gcount();
     hasher.update(std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(buffer.data()), static_cast<std::size_t>(count)));
+    done += static_cast<std::uint64_t>(count);
+    if (progress && done >= next_report) {
+      progress(done, total);
+      next_report = done + progress_interval_bytes;
+    }
+  }
+  if (progress) {
+    progress(done, total);
   }
   if (!in.eof()) {
     throw std::runtime_error("failed while checksumming temporary AIMS index");
   }
   return hasher.finish();
+}
+
+void flush_buffer(std::ostream& out, std::vector<std::uint8_t>& buffer) {
+  write_bytes(out, buffer);
+  buffer.clear();
+}
+
+constexpr std::size_t stream_buffer_flush_bytes = 8U << 20U;
+
+void append_file_contents(std::ostream& out, const std::filesystem::path& path,
+                          std::uint64_t expected_bytes, const ByteProgress& progress = {},
+                          std::uint64_t progress_base = 0, std::uint64_t progress_total = 0) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    throw std::runtime_error("failed to reopen AIMS staging file: " + path.string());
+  }
+  std::vector<char> buffer(8U << 20U);
+  std::uint64_t copied = 0;
+  while (in) {
+    in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    const auto count = in.gcount();
+    if (count <= 0) {
+      break;
+    }
+    out.write(buffer.data(), count);
+    if (!out) {
+      throw std::runtime_error("failed while writing AIMS index payload");
+    }
+    const auto before = copied;
+    copied += static_cast<std::uint64_t>(count);
+    if (progress && before / progress_interval_bytes != copied / progress_interval_bytes) {
+      progress(progress_base + copied, progress_total);
+    }
+  }
+  if (!in.eof() || copied != expected_bytes) {
+    throw std::runtime_error("failed while copying AIMS staging file: " + path.string());
+  }
+}
+
+void install_index_with_checksum(TemporaryIndexGuard& temporary,
+                                 const std::filesystem::path& path,
+                                 const ByteProgress& progress = {}) {
+  const auto checksum = checksum_file(temporary.path(), progress);
+  std::ofstream footer(temporary.path(), std::ios::binary | std::ios::app);
+  if (!footer) {
+    throw std::runtime_error("failed to append AIMS index checksum");
+  }
+  write_le<std::uint64_t>(footer, checksum);
+  footer.close();
+  if (!footer) {
+    throw std::runtime_error("failed to append AIMS index checksum");
+  }
+
+  std::error_code rename_error;
+  std::filesystem::rename(temporary.path(), path, rename_error);
+  if (rename_error) {
+    throw std::runtime_error("failed to install AIMS index atomically: " +
+                             rename_error.message());
+  }
+  temporary.commit();
 }
 
 void write_index_streaming(const std::filesystem::path& path,
@@ -655,21 +731,7 @@ void write_index_streaming(const std::filesystem::path& path,
   }
   out.close();
 
-  const auto checksum = checksum_file(temporary.path());
-  std::ofstream footer(temporary.path(), std::ios::binary | std::ios::app);
-  if (!footer) {
-    throw std::runtime_error("failed to append AIMS index checksum");
-  }
-  write_le<std::uint64_t>(footer, checksum);
-  footer.close();
-
-  std::error_code rename_error;
-  std::filesystem::rename(temporary.path(), path, rename_error);
-  if (rename_error) {
-    throw std::runtime_error("failed to install AIMS index atomically: " +
-                             rename_error.message());
-  }
-  temporary.commit();
+  install_index_with_checksum(temporary, path);
 }
 
 } // namespace
@@ -735,6 +797,251 @@ build::KmerExactIndex read_kmer_exact_index_mmap(const std::filesystem::path& pa
   std::shared_ptr<const void> owner = mapped;
   return parse_kmer_exact_index(mapped->bytes(), std::move(owner), decoded_block_cache_size,
                                 checksum_policy);
+}
+
+
+struct KmerIndexStreamWriter::Impl {
+  Impl(const std::filesystem::path& path, std::filesystem::path temp_dir)
+      : final_path(path),
+        temporary(temporary_index_path(path)),
+        staging_dir(temp_dir.empty()
+                        ? (path.has_parent_path() ? path.parent_path() : std::filesystem::path{"."})
+                        : std::move(temp_dir)) {}
+
+  ~Impl() {
+    metadata_out.close();
+    region_out.close();
+    out.close();
+    remove_staging();
+  }
+
+  Impl(const Impl&) = delete;
+  Impl& operator=(const Impl&) = delete;
+
+  void remove_staging() noexcept {
+    for (auto* staged : {&metadata_path, &region_path}) {
+      if (!staged->empty()) {
+        std::error_code ignored;
+        std::filesystem::remove(*staged, ignored);
+        staged->clear();
+      }
+    }
+  }
+
+  std::filesystem::path final_path;
+  TemporaryIndexGuard temporary;
+  std::filesystem::path staging_dir;
+  std::filesystem::path metadata_path;
+  std::filesystem::path region_path;
+  std::ofstream out;
+  std::ofstream metadata_out;
+  std::ofstream region_out;
+  std::vector<std::uint8_t> key_buffer;
+  std::vector<std::uint8_t> metadata_buffer;
+  std::vector<std::uint8_t> region_buffer;
+  IndexHeader header;
+  std::uint64_t layers_expected{0};
+  std::uint64_t layers_written{0};
+  std::uint64_t layer_seed_count{0};
+  std::uint64_t layer_seed_count_offset{0};
+  std::uint64_t metadata_bytes{0};
+  std::uint64_t region_bytes{0};
+  EncodedSeed last_value{0};
+  bool preamble_written{false};
+  bool in_layer{false};
+  bool posting_offset_set{false};
+  bool finished{false};
+  KmerIndexStreamWriter::ProgressCallback progress{};
+};
+
+KmerIndexStreamWriter::KmerIndexStreamWriter(const std::filesystem::path& path,
+                                             std::filesystem::path temp_dir)
+    : impl_(std::make_unique<Impl>(path, std::move(temp_dir))) {
+  if (!is_little_endian()) {
+    throw std::runtime_error("AIMS index writer currently requires little-endian host order");
+  }
+  impl_->out.open(impl_->temporary.path(), std::ios::binary | std::ios::trunc);
+  if (!impl_->out) {
+    throw std::runtime_error("failed to open temporary AIMS index: " +
+                             impl_->temporary.path().string());
+  }
+}
+
+KmerIndexStreamWriter::~KmerIndexStreamWriter() = default;
+
+void KmerIndexStreamWriter::write_preamble(std::uint64_t document_count,
+                                           std::uint64_t layer_count,
+                                           const std::string& source_uri,
+                                           const std::string& source_checksum,
+                                           const std::string& build_command,
+                                           std::span<const build::SequenceMetadata> sequences) {
+  auto& s = *impl_;
+  if (s.preamble_written) {
+    throw std::logic_error("AIMS index preamble already written");
+  }
+  if (layer_count == 0) {
+    throw std::runtime_error("KmerExactIndex requires at least one k-mer layer");
+  }
+  constexpr std::uint64_t header_size = 52;
+  std::array<std::uint8_t, header_size> placeholder{};
+  write_bytes(s.out, placeholder);
+  s.header.metadata_offset = header_size;
+  s.header.router_directory_offset = 0;
+  write_le<std::uint64_t>(s.out, document_count);
+  write_le<std::uint64_t>(s.out, layer_count);
+  write_string(s.out, source_uri);
+  write_string(s.out, source_checksum);
+  write_string(s.out, build_command);
+  write_le<std::uint64_t>(s.out, sequences.size());
+  for (const auto& sequence : sequences) {
+    write_le<std::uint32_t>(s.out, sequence.document_id);
+    write_le<std::uint64_t>(s.out, sequence.sequence_id);
+    write_le<std::uint64_t>(s.out, sequence.length);
+    write_string(s.out, sequence.name);
+  }
+  s.header.dictionary_directory_offset = output_offset(s.out);
+  s.layers_expected = layer_count;
+  s.preamble_written = true;
+}
+
+void KmerIndexStreamWriter::begin_layer(std::uint16_t k, std::uint64_t document_count) {
+  auto& s = *impl_;
+  if (!s.preamble_written || s.in_layer || s.finished) {
+    throw std::logic_error("AIMS index layer started out of order");
+  }
+  if (s.layers_written >= s.layers_expected) {
+    throw std::logic_error("more AIMS index layers than declared");
+  }
+  const auto base = s.final_path.filename().string();
+  s.metadata_path = temporary_index_path(s.staging_dir / (base + ".layer-metadata"));
+  s.metadata_out.open(s.metadata_path, std::ios::binary | std::ios::trunc);
+  s.region_path = temporary_index_path(s.staging_dir / (base + ".layer-postings"));
+  s.region_out.open(s.region_path, std::ios::binary | std::ios::trunc);
+  if (!s.metadata_out || !s.region_out) {
+    throw std::runtime_error("failed to open AIMS staging files in: " + s.staging_dir.string());
+  }
+
+  write_le<std::uint16_t>(s.out, k);
+  write_le<std::uint8_t>(s.out, static_cast<std::uint8_t>(SeedFamily::Kmer));
+  write_le<std::uint8_t>(s.out, 0);
+  write_le<std::uint64_t>(s.out, document_count);
+  s.layer_seed_count_offset = output_offset(s.out);
+  write_le<std::uint64_t>(s.out, 0); // seed count, patched in end_layer()
+  s.layer_seed_count = 0;
+  s.metadata_bytes = 0;
+  s.region_bytes = 0;
+  s.in_layer = true;
+}
+
+void KmerIndexStreamWriter::append_seed(EncodedSeed value,
+                                        const index::SeedMetadata& metadata,
+                                        std::span<const std::uint8_t> encoded_block) {
+  auto& s = *impl_;
+  if (!s.in_layer) {
+    throw std::logic_error("AIMS seed appended outside a layer");
+  }
+  if (s.layer_seed_count != 0 && value <= s.last_value) {
+    throw std::runtime_error("AIMS streamed seeds must be strictly increasing");
+  }
+  if (metadata.estimated_posting_bytes != encoded_block.size() ||
+      metadata.document_frequency > metadata.collection_frequency) {
+    throw std::runtime_error("invalid AIMS seed metadata");
+  }
+  for (unsigned b = 0; b < 8U; ++b) {
+    s.key_buffer.push_back(static_cast<std::uint8_t>(value >> (8U * b)));
+  }
+  const auto metadata_before = s.metadata_buffer.size();
+  append_varint(s.metadata_buffer, metadata.document_frequency);
+  append_varint(s.metadata_buffer, metadata.collection_frequency);
+  s.metadata_buffer.push_back(static_cast<std::uint8_t>(metadata.frequency_class));
+  append_varint(s.metadata_buffer, encoded_block.size());
+  s.metadata_bytes += s.metadata_buffer.size() - metadata_before;
+  s.region_buffer.insert(s.region_buffer.end(), encoded_block.begin(), encoded_block.end());
+  s.region_bytes += encoded_block.size();
+  s.last_value = value;
+  ++s.layer_seed_count;
+
+  if (s.key_buffer.size() >= stream_buffer_flush_bytes) {
+    flush_buffer(s.out, s.key_buffer);
+  }
+  if (s.metadata_buffer.size() >= stream_buffer_flush_bytes) {
+    flush_buffer(s.metadata_out, s.metadata_buffer);
+  }
+  if (s.region_buffer.size() >= stream_buffer_flush_bytes) {
+    flush_buffer(s.region_out, s.region_buffer);
+  }
+}
+
+void KmerIndexStreamWriter::end_layer() {
+  auto& s = *impl_;
+  if (!s.in_layer) {
+    throw std::logic_error("AIMS index layer ended without being started");
+  }
+  flush_buffer(s.out, s.key_buffer);
+  flush_buffer(s.metadata_out, s.metadata_buffer);
+  flush_buffer(s.region_out, s.region_buffer);
+  s.metadata_out.close();
+  s.region_out.close();
+  if (!s.metadata_out || !s.region_out) {
+    throw std::runtime_error("failed to finalize AIMS staging files");
+  }
+
+  const auto resume = output_offset(s.out);
+  s.out.seekp(static_cast<std::streamoff>(s.layer_seed_count_offset));
+  write_le<std::uint64_t>(s.out, s.layer_seed_count);
+  s.out.seekp(static_cast<std::streamoff>(resume));
+
+  ByteProgress copy_progress;
+  const auto copy_total = s.metadata_bytes + s.region_bytes;
+  if (s.progress) {
+    copy_progress = [&s](std::uint64_t done, std::uint64_t total) {
+      s.progress(Stage::AssembleLayer, done, total);
+    };
+    copy_progress(0, copy_total);
+  }
+  write_le<std::uint64_t>(s.out, s.metadata_bytes);
+  append_file_contents(s.out, s.metadata_path, s.metadata_bytes, copy_progress, 0, copy_total);
+  if (!s.posting_offset_set) {
+    s.header.posting_directory_offset = output_offset(s.out);
+    s.posting_offset_set = true;
+  }
+  write_le<std::uint64_t>(s.out, s.region_bytes);
+  append_file_contents(s.out, s.region_path, s.region_bytes, copy_progress, s.metadata_bytes,
+                       copy_total);
+  if (copy_progress) {
+    copy_progress(copy_total, copy_total);
+  }
+  s.remove_staging();
+  s.in_layer = false;
+  ++s.layers_written;
+}
+
+void KmerIndexStreamWriter::finish() {
+  auto& s = *impl_;
+  if (!s.preamble_written || s.in_layer || s.finished ||
+      s.layers_written != s.layers_expected) {
+    throw std::logic_error("AIMS index finished before all layers were written");
+  }
+  s.header.checksum_footer_offset = output_offset(s.out);
+  s.out.seekp(0);
+  write_header(s.out, s.header);
+  s.out.flush();
+  if (!s.out) {
+    throw std::runtime_error("failed to finalize temporary AIMS index");
+  }
+  s.out.close();
+  ByteProgress checksum_progress;
+  if (s.progress) {
+    checksum_progress = [&s](std::uint64_t done, std::uint64_t total) {
+      s.progress(Stage::Checksum, done, total);
+    };
+  }
+  install_index_with_checksum(s.temporary, s.final_path, checksum_progress);
+  s.finished = true;
+}
+
+void KmerIndexStreamWriter::set_progress_callback(ProgressCallback callback) {
+  impl_->progress = std::move(callback);
 }
 
 } // namespace aims::serialization

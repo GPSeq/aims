@@ -20,6 +20,10 @@ struct FrequencyThresholds {
   std::uint64_t hot_max{128};
 };
 
+/** Map a seed's collection frequency to its build-time frequency class. */
+[[nodiscard]] FrequencyClass classify_frequency(std::uint64_t collection_frequency,
+                                                const FrequencyThresholds& thresholds);
+
 struct KmerBuildOptions {
   FrequencyThresholds frequency_thresholds{};
   std::uint32_t thread_count{1};

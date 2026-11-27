@@ -26,6 +26,7 @@ find_package(Doxygen QUIET)
 find_program(LATEXMK_EXECUTABLE latexmk)
 
 add_library(aims
+  src/build/external_index_builder.cpp
   src/build/index_builder.cpp
   src/codecs/delta_varint.cpp
   src/codecs/posting_block_codec.cpp

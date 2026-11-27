@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -11,7 +13,6 @@
 #include "aims/seeds/kmer_generator.hpp"
 
 namespace aims::build {
-namespace {
 
 // Convert raw collection frequency into the frequency class used by query policies.
 FrequencyClass classify_frequency(std::uint64_t cf, const FrequencyThresholds& thresholds) {
@@ -30,6 +31,8 @@ FrequencyClass classify_frequency(std::uint64_t cf, const FrequencyThresholds& t
   // Very hot seeds are usually repetitive sequence evidence and should be budgeted carefully.
   return FrequencyClass::VeryHot;
 }
+
+namespace {
 
 void validate_thread_count(const KmerBuildOptions& options) {
   if (options.thread_count == 0) {
@@ -51,6 +54,32 @@ std::int64_t checked_parallel_layer_count(std::size_t size) {
   }
   return static_cast<std::int64_t>(size);
 }
+
+// Exceptions must not escape an OpenMP structured block (that calls std::terminate), so each
+// iteration's body runs through this guard and the first exception is rethrown afterwards.
+class ParallelExceptionGuard {
+public:
+  template <typename Body>
+  void run(Body&& body) noexcept {
+    try {
+      body();
+    } catch (...) {
+      const std::lock_guard lock(mutex_);
+      if (!exception_) {
+        exception_ = std::current_exception();
+      }
+    }
+  }
+  void rethrow_if_any() const {
+    if (exception_) {
+      std::rethrow_exception(exception_);
+    }
+  }
+
+private:
+  std::mutex mutex_;
+  std::exception_ptr exception_;
+};
 
 std::uint64_t document_frequency_for_sorted_postings(
     std::span<const index::Posting> posting_list) {
@@ -120,14 +149,15 @@ void KmerExactIndexBuilder::add_records(std::span<const io::FastaRecord> records
   }
   document_count_ += records.size();
   const auto layer_count = checked_parallel_layer_count(layers_.size());
+  ParallelExceptionGuard guard;
 #ifdef AIMS_HAS_OPENMP
 #pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(options_.thread_count)) \
     if (options_.thread_count > 1 && layers_.size() > 1)
 #endif
-  for (std::int64_t i = 0; i < layer_count; ++i) {
+  for (std::int64_t i = 0; i < layer_count; ++i) guard.run([&] {
     auto& layer = layers_[static_cast<std::size_t>(i)];
     if (!seeds::can_encode_k(layer.k)) {
-      continue;
+      return;
     }
     // Grow geometrically: exact per-chunk reserves would copy the array once per chunk.
     const auto needed = layer.entries.size() + total_bases;
@@ -146,7 +176,8 @@ void KmerExactIndexBuilder::add_records(std::span<const io::FastaRecord> records
                            });
                          });
     }
-  }
+  });
+  guard.rethrow_if_any();
 }
 
 FixedKIndex KmerExactIndexBuilder::finish_layer(LayerAccumulator& layer) const {
@@ -224,14 +255,16 @@ KmerExactIndex KmerExactIndexBuilder::finish() {
   index.layers.resize(layers_.size());
   // Build each fixed-k layer independently so ablation and per-k metrics remain clean.
   const auto layer_count = checked_parallel_layer_count(layers_.size());
+  ParallelExceptionGuard guard;
 #ifdef AIMS_HAS_OPENMP
 #pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(options_.thread_count)) \
     if (options_.thread_count > 1 && layers_.size() > 1)
 #endif
-  for (std::int64_t i = 0; i < layer_count; ++i) {
+  for (std::int64_t i = 0; i < layer_count; ++i) guard.run([&] {
     index.layers[static_cast<std::size_t>(i)] =
         finish_layer(layers_[static_cast<std::size_t>(i)]);
-  }
+  });
+  guard.rethrow_if_any();
   index.sequences = std::move(sequences_);
   return index;
 }

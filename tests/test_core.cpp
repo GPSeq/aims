@@ -9,6 +9,7 @@
 #include <sstream>
 #include <vector>
 
+#include "aims/build/external_index_builder.hpp"
 #include "aims/build/index_builder.hpp"
 #include "aims/codecs/delta_varint.hpp"
 #include "aims/codecs/posting_block_codec.hpp"
@@ -135,6 +136,99 @@ void test_chunked_sequence_reader_and_streaming_index_build() {
              in_memory_layer.postings.fetch(seed_index).size());
     }
   }
+}
+
+std::vector<std::uint8_t> read_all_bytes(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+void test_external_build_matches_in_memory_writer() {
+  const auto dir = std::filesystem::temp_directory_path() / "aims_external_build_test";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const auto fasta = dir / "refs.fa";
+  {
+    std::mt19937_64 rng(1234);
+    const char alphabet[] = {'A', 'C', 'G', 'T', 'a', 'N'};
+    std::ofstream out(fasta);
+    for (int r = 0; r < 6; ++r) {
+      out << ">rec" << r << " description\n";
+      const auto length = 500 + static_cast<int>(rng() % 3000);
+      for (int i = 0; i < length; ++i) {
+        // Mostly ACGT with occasional soft-masked and ambiguous bases; a low-entropy stretch
+        // makes some seeds repeat across runs.
+        const auto pick = rng() % 100;
+        char base = alphabet[rng() % 4];
+        if (pick < 3) {
+          base = alphabet[4];
+        } else if (pick < 4) {
+          base = alphabet[5];
+        } else if (i > 200 && i < 400) {
+          base = "ACG"[i % 3];
+        }
+        out << base;
+        if (i % 60 == 59) {
+          out << '\n';
+        }
+      }
+      out << '\n';
+    }
+  }
+
+  const std::vector<std::uint16_t> k_values = {1, 5, 16, 31, 32};
+  aims::build::KmerBuildOptions options;
+  options.frequency_thresholds = {.rare_max = 1, .medium_max = 4, .hot_max = 20};
+  const aims::build::ExternalBuildProvenance provenance{
+      .source_uri = "refs.fa", .source_checksum = "x", .build_command = "test"};
+
+  auto expected = aims::build::build_kmer_exact(aims::io::read_sequences(fasta), k_values, options);
+  expected.source_uri = provenance.source_uri;
+  expected.source_checksum = provenance.source_checksum;
+  expected.build_command = provenance.build_command;
+  const auto expected_path = dir / "expected.aims";
+  aims::serialization::write_kmer_exact_index(expected_path, expected);
+  const auto expected_bytes = read_all_bytes(expected_path);
+
+  std::vector<std::uint32_t> thread_counts = {1};
+#ifdef AIMS_HAS_OPENMP
+  thread_counts.push_back(4);
+#endif
+  for (const auto threads : thread_counts) {
+    for (const std::uint64_t budget : {std::uint64_t{16} << 10U, std::uint64_t{64} << 20U}) {
+      options.thread_count = threads;
+      aims::build::ExternalBuildOptions external;
+      external.memory_budget_bytes = budget;
+      external.max_bases_per_chunk = 4000;
+      const auto actual_path = dir / "actual.aims";
+      const auto summary = aims::build::build_kmer_exact_index_file(
+          fasta, actual_path, k_values, options, external, provenance);
+      CHECK(summary.layers.size() == k_values.size());
+      CHECK(summary.document_count == expected.document_count);
+      for (std::size_t i = 0; i < k_values.size(); ++i) {
+        CHECK(summary.layers[i].distinct_seeds == expected.layers[i].dictionary.size());
+        CHECK((budget > (std::uint64_t{1} << 20U)) == (summary.layers[i].spilled_runs == 0));
+      }
+      CHECK(read_all_bytes(actual_path) == expected_bytes);
+      const auto loaded = aims::serialization::read_kmer_exact_index(actual_path);
+      CHECK(loaded.layers.size() == k_values.size());
+      std::filesystem::remove(actual_path);
+    }
+  }
+  // Only the inputs and the reference index remain: no runs or staging files leak.
+  std::size_t leftover = 0;
+  for ([[maybe_unused]] const auto& entry : std::filesystem::directory_iterator(dir)) {
+    ++leftover;
+  }
+  CHECK(leftover == 2);
+
+  std::vector<std::size_t> chunk_sizes;
+  aims::io::read_sequence_chunks(fasta, 1024, 4000,
+                                 [&](std::span<const aims::io::FastaRecord> chunk) {
+                                   chunk_sizes.push_back(chunk.size());
+                                 });
+  CHECK(chunk_sizes.size() > 1);
+  std::filesystem::remove_all(dir);
 }
 
 void test_fixed_k_index_and_lookup() {
@@ -840,6 +934,7 @@ int main() {
   test_fastq_reader();
   test_crlf_sequence_reader();
   test_chunked_sequence_reader_and_streaming_index_build();
+  test_external_build_matches_in_memory_writer();
   test_kmer_generation_splits_ambiguous_runs();
   test_fixed_k_index_and_lookup();
   test_configurable_frequency_classes();

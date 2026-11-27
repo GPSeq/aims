@@ -65,7 +65,7 @@ cmake --build build-release --parallel
 ctest --test-dir build-release --output-on-failure
 ```
 
-Optional OpenMP build support parallelizes independent k-mer layers during index construction. `--threads N` only uses more than one worker when the binary was configured with `AIMS_ENABLE_OPENMP=ON`.
+Optional OpenMP build support parallelizes sorting of k-mer occurrence buffers during index construction. `--threads N` only uses more than one worker when the binary was configured with `AIMS_ENABLE_OPENMP=ON`.
 
 ```sh
 cmake -S . -B build-omp -DCMAKE_BUILD_TYPE=Release -DAIMS_ENABLE_ASAN=OFF -DAIMS_ENABLE_OPENMP=ON
@@ -84,7 +84,7 @@ cmake -S . -B build-omp -DCMAKE_BUILD_TYPE=Release -DAIMS_ENABLE_ASAN=OFF -DAIMS
 Build a serialized exact k-mer index:
 
 ```sh
-build-omp/aims_build --ref refs.fa --out index.aims --k 15,19,23,27,31 --threads 5
+build-omp/aims_build --ref refs.fa --out index.aims --k 15,19,23,27,31 --threads 10
 ```
 
 `aims_build` arguments:
@@ -94,9 +94,22 @@ build-omp/aims_build --ref refs.fa --out index.aims --k 15,19,23,27,31 --threads
 | `--ref refs.fa` | yes | FASTA or FASTQ reference file to index. |
 | `--out index.aims` | yes | Output path for the serialized AIMS index. |
 | `--k 15,19,23` | yes | Comma-separated k-mer lengths, each in `1..32`; each k becomes one independent layer. |
-| `--chunk-size records` | no | Number of input records processed per streaming chunk, default `1024`. |
+| `--chunk-size records` | no | Maximum input records per streaming chunk, default `1024`. Chunks are also cut at ~64 Mbp so genome-scale FASTA is never loaded whole. |
 | `--frequency-thresholds rare,medium,hot` | no | Collection-frequency class thresholds stored in seed metadata; above hot is `very_hot`. |
-| `--threads N` | no | OpenMP worker count for independent k layers, default `1`; requires `AIMS_ENABLE_OPENMP=ON` for `N > 1`. |
+| `--threads N` | no | OpenMP worker count used to sort k-mer buffers, default `1`; requires `AIMS_ENABLE_OPENMP=ON` for `N > 1`. |
+| `--memory-gb GB` | no | Size of the k-mer sort buffer in GiB, default `4`. Peak RSS is this plus a few hundred MB (input chunk and merge buffers). |
+| `--tmp-dir dir` | no | Directory for sorted runs and staging files, default: the output file's directory. Removed automatically when the build ends. |
+
+`aims_build` uses a bounded-memory external sort: layers are built one at a time, occurrences that do not fit in `--memory-gb` are spilled to sorted runs (16 bytes per occurrence) and k-way merged straight into the index file. The output is byte-identical to the in-memory builder. The reference is read once per layer plus one metadata pass.
+
+Genome-scale example (hg38, five layers). Put `--out` and `--tmp-dir` on a fast local filesystem (on WSL, the Linux disk rather than `/mnt/c`):
+
+```sh
+build-omp/aims_build --ref hg38.fa --out ~/hg38_index.aims \
+  --k 16,23,27,31,32 --threads 10 --memory-gb 8 --tmp-dir ~
+```
+
+Size planning: temporary runs need about `16 bytes x occurrences` of one layer (~50 GB for hg38), and the finished index is roughly 75–80 bytes per indexed base across five layers (chr21: 40 Mbp -> 3.2 GB; hg38 -> ~230 GB). Loading an index for querying currently builds in-memory dictionaries (~70 bytes per distinct seed; the chr21 index above needs ~15 GB RAM to load), so a full multi-k hg38 index needs far more RAM than it takes to build.
 
 Query a serialized index:
 
