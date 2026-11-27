@@ -125,7 +125,7 @@ public:
       last_draw_ = now;
       std::cerr << '\r' << render(done, total) << "\033[K" << std::flush;
       bar_drawn_ = true;
-    } else if (total != 0) {
+    } else if (total != 0 && done != 0) {
       const auto decile = static_cast<int>(10.0 * static_cast<double>(done) /
                                            static_cast<double>(total));
       if (decile > last_logged_decile_) {
