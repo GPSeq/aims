@@ -1,1 +1,0 @@
-build-omp/aims_build --ref /mnt/c/Users/ahmad/Desktop/AMRKS/hg38.fa --out hg38_index.aims --k 16,23,27,31,32 --threads 10
